@@ -19,7 +19,10 @@
 # rebuild in .github/workflows/base-image.yml bounds how stale that gets.
 # (OSS-Fuzz proper is unaffected: it checks out trunk on every daily build.)
 
-FROM gcr.io/oss-fuzz-base/base-builder
+# Keep the tag and the package list in step with projects/r/Dockerfile in
+# google/oss-fuzz.  Ubuntu 24.04's glibc has no <rpc/xdr.h>, and R's
+# configure stops without libtirpc-dev there.
+FROM gcr.io/oss-fuzz-base/base-builder:ubuntu-24-04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gfortran \
@@ -28,6 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         liblzma-dev \
         libpcre2-dev \
         libreadline-dev \
+        libtirpc-dev \
         subversion \
         texinfo \
         zlib1g-dev \
