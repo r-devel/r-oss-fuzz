@@ -13,7 +13,7 @@ from whatever followed it on the heap (oss-fuzz testcase
 factor has levels gets to the same read, and a factor array with rows
 but no elements has no codes to read at all.
 
-Upstream status: r-devel/r-svn PR #567 (no Bugzilla report yet).
+Upstream status: r-devel/r-svn PR #567; R Bugzilla bug 19393.
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 
