@@ -19,8 +19,9 @@ the buffer, the pending entries move to the front if at least half of it
 has been consumed, and the buffer grows otherwise.
 
 Upstream status: laurikari/tre PR #145 (r-devel/tre branch
-fix-approx-ringbuffer, in its r-integration branch); r-devel/r-svn PR
-#537 re-vendors that branch (no Bugzilla report yet).
+fix-approx-ringbuffer; its r-integration branch is the copy in R trunk
+and has only the first commit of that PR); r-devel/r-svn PR #537
+proposes the rest for R (no Bugzilla report yet).
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 

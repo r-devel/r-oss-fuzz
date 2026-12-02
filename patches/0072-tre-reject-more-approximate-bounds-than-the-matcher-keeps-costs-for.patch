@@ -14,8 +14,9 @@ table.  Make tre_compile() reject such patterns with REG_ESPACE, as for
 TRE's other size limits.
 
 Upstream status: laurikari/tre PR #172 (r-devel/tre branch
-bugfix/approx-param-depth, in its r-integration branch); r-devel/r-svn
-PR #537 re-vendors that branch (no Bugzilla report yet).
+bugfix/approx-param-depth; its r-integration branch is the copy in R
+trunk and does not have the fix); r-devel/r-svn PR #537 proposes it for
+R (no Bugzilla report yet).
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 

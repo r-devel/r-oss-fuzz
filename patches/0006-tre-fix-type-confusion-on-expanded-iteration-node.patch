@@ -21,7 +21,7 @@ so node_copy is tagged ITERATION while holding a 16-byte
 tre_catenation_t, which every later pass reads back as a 32-byte
 tre_iteration_t.  Pass node->type instead.
 
-With the TRE update in r90973 (PR#19331) this no longer reads out of
+With the TRE update in r91008 (PR#19331) this no longer reads out of
 bounds where the fuzzer saw it, but tre_ast_to_tnfa() now asserts on the
 garbage max, so every such pattern fails with "assertion 'iter->max ==
 -1 || iter->max == 1' failed in executing regexp" (R maps TRE's assert()
@@ -30,8 +30,9 @@ and match.  The other half of the earlier version of this patch, copying
 the whole literal union in tre_copy_ast(), is fixed by the update.
 
 Upstream status: laurikari/tre PR #170 (r-devel/tre branch
-bugfix/expand-ast-node-type, in its r-integration branch); r-devel/r-svn
-PR #537 re-vendors that branch (no Bugzilla report yet).
+bugfix/expand-ast-node-type; its r-integration branch is the copy in R
+trunk and does not have the fix); r-devel/r-svn PR #537 proposes it for
+R (no Bugzilla report yet).
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 
