@@ -30,9 +30,8 @@ and match.  The other half of the earlier version of this patch, copying
 the whole literal union in tre_copy_ast(), is fixed by the update.
 
 Upstream status: laurikari/tre PR #170 (r-devel/tre branch
-bugfix/expand-ast-node-type; its r-integration branch is the copy in R
-trunk and does not have the fix); r-devel/r-svn PR #537 proposes it for
-R (no Bugzilla report yet).
+bugfix/expand-ast-node-type, in its r-integration branch since 67fa6f9);
+r-devel/r-svn PR #537 re-vendors that branch (no Bugzilla report yet).
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 
