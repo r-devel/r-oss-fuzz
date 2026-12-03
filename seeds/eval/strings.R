@@ -1,0 +1,11 @@
+s <- c(first = "abc", second = "", third = NA, "caf\u00e9", "\xe9")
+u <- enc2utf8(s[1:4])
+v <- enc2native(u)
+l <- list(a = s, b = 1:3, c = list(d = "deep"))
+n <- c(nzchar(s[1:4]), nzchar(s[3], keepNA = TRUE), nzchar(123L))
+p <- .subset(l, c("a", "c"))
+q <- .subset2(l, "c")
+r <- .subset2(l, c(3L, 1L))
+t <- .subset(s, -1L)
+list(u == v, n, names(p), q$d, r, t, as.character(l$b), u[[4]] > "cafe",
+     min(s[1:2]), max(u, na.rm = TRUE), is.character(as.character(s)))

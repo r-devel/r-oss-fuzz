@@ -1,5 +1,6 @@
 /* Standalone behavioral checks; include the harness to test its boundaries. */
 #include <assert.h>
+#include <limits.h>
 #include <sys/wait.h>
 #include "../harnesses/eval.c"
 
@@ -159,9 +160,128 @@ static int native_compiler(void)
 }
 
 
+/* The repository root, for the dictionary and the seeds. */
+static const char *check_repo;
+
+/* The allowlisted names the fuzzer has no spelling for.  It does not find
+ * a name by mutation: two weeks after the allowlist gained a hundred
+ * primitives that neither file named, the bots' corpus (20900 inputs)
+ * had never called cumsum, round, trunc, range, xtfrm, anyNA or as.call,
+ * and nothing in nmath.  A replacement function is spelled as its getter
+ * (`names(x) <- v`), and a one-character name needs no dictionary entry. */
+static const char check_spelled_fn_source[] = R"(
+function(names, paths) {
+    setter <- nchar(names) > 2L & endsWith(names, "<-")
+    stems <- unique(ifelse(setter, substr(names, 1L, nchar(names) - 2L), names))
+
+    entries <- readLines(paths[[1L]])
+    entries <- entries[startsWith(entries, "\"")]
+    entries <- substr(entries, 2L, nchar(entries) - 1L)
+    words <- stems[nchar(stems) > 1L]
+    unlisted <- words[!(words %in% entries | paste0(words, "(") %in% entries)]
+
+    used <- character()
+    for (file in list.files(paths[[2L]], full.names = TRUE))
+        used <- c(used, all.names(parse(file, keep.source = FALSE)))
+    unused <- setdiff(stems, used)
+
+    c(character(),
+      if (length(unlisted)) paste("not in the dictionary:", unlisted),
+      if (length(unused)) paste("not in any seed:", unused))
+}
+)";
+
+static void check_names_spelled(void)
+{
+    size_t n_primitives = sizeof(eval_primitives) / sizeof(*eval_primitives);
+    size_t n_wrappers = sizeof(eval_wrapper_table) / sizeof(*eval_wrapper_table);
+    char dictionary[PATH_MAX], seeds[PATH_MAX];
+    snprintf(dictionary, sizeof(dictionary), "%s/dictionaries/eval.dict", check_repo);
+    snprintf(seeds, sizeof(seeds), "%s/seeds/eval", check_repo);
+
+    SEXP names, paths, fn, call, missing;
+    Rf_protect(names = Rf_allocVector(STRSXP, (R_xlen_t)(n_primitives + n_wrappers)));
+    for (size_t i = 0; i < n_primitives; i++)
+        SET_STRING_ELT(names, (R_xlen_t)i, Rf_mkChar(eval_primitives[i]));
+    for (size_t i = 0; i < n_wrappers; i++)
+        SET_STRING_ELT(names, (R_xlen_t)(n_primitives + i),
+                       Rf_mkChar(eval_wrapper_table[i].name));
+    Rf_protect(paths = Rf_allocVector(STRSXP, 2));
+    SET_STRING_ELT(paths, 0, Rf_mkChar(dictionary));
+    SET_STRING_ELT(paths, 1, Rf_mkChar(seeds));
+
+    Rf_protect(fn = R_ParseEvalString(check_spelled_fn_source, R_BaseEnv));
+    Rf_protect(call = Rf_lang3(fn, names, paths));
+    Rf_protect(missing = Rf_eval(call, R_BaseEnv));
+
+    for (R_xlen_t i = 0; i < XLENGTH(missing); i++)
+        fprintf(stderr, "eval: %s\n", CHAR(STRING_ELT(missing, i)));
+    assert(XLENGTH(missing) == 0);
+    Rf_unprotect(5);
+}
+
+typedef struct {
+    const char *path;
+    const uint8_t *data;
+    size_t size;
+} seed_check_t;
+
+static void check_seed_source(void *data)
+{
+    const seed_check_t *seed = data;
+    eval_input_t input = { seed->data, seed->size };
+    int error = 0;
+    eval_source(&input, &error);
+    if (error) {
+        fprintf(stderr, "seed %s stopped at an error: %s", seed->path, R_curErrorBuf());
+        abort();
+    }
+}
+
+/* A seed that stops at an error never runs the lines after it, so what
+ * they call is in the corpus in name only.  The two allowlisted
+ * primitives that cannot succeed here (is.single, and `@` without S4
+ * objects) sit in closures the seeds define and do not call. */
+static void check_seeds_run(void)
+{
+    char seeds[PATH_MAX];
+    snprintf(seeds, sizeof(seeds), "%s/seeds/eval", check_repo);
+
+    SEXP dir, fn, call, files;
+    Rf_protect(dir = Rf_mkString(seeds));
+    Rf_protect(fn = R_ParseEvalString("function(dir) list.files(dir, full.names = TRUE)",
+                                      R_BaseEnv));
+    Rf_protect(call = Rf_lang2(fn, dir));
+    Rf_protect(files = Rf_eval(call, R_BaseEnv));
+    assert(XLENGTH(files) > 0);
+
+    for (R_xlen_t i = 0; i < XLENGTH(files); i++) {
+        static uint8_t buffer[FUZZ_MAX_INPUT + 1];
+        const char *path = CHAR(STRING_ELT(files, i));
+        FILE *file = fopen(path, "rb");
+        assert(file != NULL);
+        size_t size = fread(buffer, 1, sizeof(buffer), file);
+        fclose(file);
+
+        /* What fuzz_target_run requires of an input before it runs it. */
+        if (size == 0 || size > FUZZ_MAX_INPUT || memchr(buffer, '\0', size) ||
+            !eval_valid_utf8(buffer, size)) {
+            fprintf(stderr, "seed %s would be skipped by the harness\n", path);
+            abort();
+        }
+
+        seed_check_t seed = { path, buffer, size };
+        assert(R_ToplevelExec(check_seed_source, &seed));
+        assert(eval_budget == 0);
+    }
+    Rf_unprotect(4);
+}
+
 static void run_checks(void *unused)
 {
     (void)unused;
+    check_names_spelled();
+    check_seeds_run();
     check("1 + 2 * 3", 0, 7);
     check("f <- function(x, y = x + 1) y * 2; f(3)", 0, 8);
     check("f <- function(x, y) x; f(42, missing_name)", 0, 42);
@@ -535,6 +655,12 @@ static void check_after_fork(void)
 
 int main(int argc, char **argv)
 {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <repository root>\n", argv[0]);
+        return 2;
+    }
+    check_repo = argv[1];
+
     LLVMFuzzerInitialize(&argc, &argv);
     /* The checks call R directly, so they run where R does. */
     fuzz_run_on_r_thread(run_checks, NULL);
