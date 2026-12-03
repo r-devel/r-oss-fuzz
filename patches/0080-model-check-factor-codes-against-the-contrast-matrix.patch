@@ -1,0 +1,64 @@
+Check a factor's codes against the rows of its contrast matrix in
+model.matrix(), so the formula target stops reading past that matrix.
+
+modelmatrix() in src/library/stats/src/model.c fills the columns of a
+factor by indexing the contrast matrix with the factor's codes
+(firstfactor(), addfactor()) and never compared the two.  Arithmetic on
+an ordered and an unordered factor only warns and returns the product of
+the codes with the first factor's class and levels, so
+`~ interaction(o * g)` gave model.matrix() a three-level factor with
+codes up to 6, and rows 4 and 6 of its 3-row contrast matrix were read
+from whatever followed it on the heap (oss-fuzz testcase
+6511413793980416).  A "contrasts" attribute with fewer rows than the
+factor has levels gets to the same read, and a factor array with rows
+but no elements has no codes to read at all.
+
+Upstream status: r-devel/r-svn PR #567; R Bugzilla bug 19393.
+Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
+it as already-applied in the meantime, which is harmless).
+
+--- a/src/library/stats/src/model.c
++++ b/src/library/stats/src/model.c
+@@ -243,6 +243,33 @@ SEXP modelframe(SEXP call, SEXP op, SEXP args, SEXP rho)
+ 	/* The code below is related to model expansion */
+ 	/* and is ultimately called by modelmatrix. */
+ 
++/* firstfactor() and addfactor() read n codes and index the rows of the
++   contrast matrix by them.  A factor can hold codes outside 1..nlevels
++   (arithmetic on two factors of different classes keeps the class), a
++   "contrasts" attribute can give a matrix with fewer rows than there are
++   levels, and an array can have n rows and no elements. */
++static void checkCodes(SEXP var, int n, SEXP contrast, int ivar)
++{
++    // without columns to fill, no code is read
++    if (ncols(contrast) == 0)
++	return;
++
++    if (XLENGTH(var) < n)
++	error(_("variable %d has fewer elements than rows"), ivar + 1);
++
++    const int *v = INTEGER(var);
++    int nrc = nrows(contrast);
++    int adj = isLogical(var) ? 1 : 0;
++    for (int i = 0; i < n; i++) {
++	if (v[i] == NA_INTEGER)
++	    continue;
++	int row = v[i] - 1 + adj;
++	if (row < 0 || row >= nrc)
++	    error(_("variable %d has codes outside the rows of its contrast matrix"),
++		  ivar + 1);
++    }
++}
++
+ static void firstfactor(double *x, int nrx, int ncx,
+ 			double *c, int nrc, int ncc, int *v, int adj)
+ {
+@@ -723,6 +750,8 @@ SEXP modelmatrix(SEXP call, SEXP op, SEXP args, SEXP rho)
+ 		    break;
+ 		}
+ 		PROTECT(contrast);
++		if (INTEGER(nlevs)[i] > 0)
++		    checkCodes(var_i, n, contrast, i);
+ 		if (jnext == jstart) {
+ 		    if (INTEGER(nlevs)[i] > 0) {
+ 			int adj = isLogical(var_i)?1:0;
