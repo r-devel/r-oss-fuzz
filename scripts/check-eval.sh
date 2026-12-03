@@ -18,4 +18,4 @@ ${CC:-cc} ${CFLAGS:-} -std=gnu11 -Wall -Wextra -Wno-unused-function \
 
 R_HOME="$eval_r_home" R_VSIZE=8Mb R_MAX_VSIZE=8Mb \
     LD_LIBRARY_PATH="$eval_r_home/lib:${LD_LIBRARY_PATH:-}" \
-    "$eval_build/check-eval"
+    "$eval_build/check-eval" "$eval_repo"

@@ -312,7 +312,10 @@ before:
    `cumsum`, `range`, complex accessors, `%*%`, `crossprod`, `xtfrm`,
    `anyNA`, `as.call`, `call`, `...elt`, `.subset2`, `length<-`,
    `storage.mode<-`. The list in `eval.c` is explicit, so a primitive R adds
-   later stays out until someone reads it. Besides the capability set, the
+   later stays out until someone reads it. The fuzzer only began calling
+   these in 2026-12, when the seeds and the dictionary caught up with the
+   list (see Seeds and dictionary), so that is when the tier's quiet
+   period starts. Besides the capability set, the
    tier leaves out primitives that would undo a limit already in place:
    `<<-` (it assigns in the global environment when no enclosing frame has
    the name), `~` (a formula carries its caller's environment), `Exec`,
@@ -341,6 +344,40 @@ caps inputs at 8 KiB; SQLite's `ossfuzz.c` uses a progress-handler step
 limit. CPython's targets compile but never execute, so there is no Python
 evaluator fuzzer to compare with. None of them use wall-clock limits.
 
+## Seeds and dictionary
+
+An allowlist entry is only fuzzed once the fuzzer can spell it. Mutation
+does not turn `sum(` into `cumsum(`, and R finds a symbol by hashing its
+name, so libFuzzer's comparison tracing rarely sees the input next to a
+name it could have used. Tier 2 showed how completely that holds: it added
+about a hundred primitives to the allowlist and none to
+[`dictionaries/eval.dict`](../dictionaries/eval.dict) or
+[`seeds/eval`](../seeds/eval), and two weeks later the bots' corpus of
+about 20900 inputs had never called `cumsum`, `round`, `trunc`, `range`,
+`xtfrm`, `anyNA`, `as.call`, `length<-` or `storage.mode<-`, had reached
+one function in `nmath`, and had entered the complex accessors twice
+(coverage report of 2026-12-03). What it did reach was what the seeds and
+the dictionary named. In a local five-minute run of one build, seeds and a
+dictionary that name everything reach 9580 edges where the old ones reach
+8010, and 126 more functions.
+
+So every allowlisted name has a dictionary entry and a seed that calls it,
+and `tests/eval.c` fails for one that has not; it also runs every seed and
+fails if one stops at an error, since the calls after the error would be
+in the corpus in name only. Writing the seeds showed that five tier 2
+names do less here than their place in the allowlist suggests:
+
+- `range` and `xtfrm` hand over to `range.default` and `xtfrm.default`,
+  which they look up from the caller's environment and so do not find.
+  They work when the input defines those, as `seeds/eval/cumulative.R`
+  does, and then call the input's own closure.
+- `unCfillPOSIXlt` accepts an unclassed list of the nine date-time
+  components only while their lengths agree or its `balanced` attribute is
+  set; filling the short ones needs the `POSIXlt` class.
+- `is.single` is an error for every argument, and `@` for every object
+  that is not S4, which nothing here can make. The seeds name both in
+  closures they do not call.
+
 ## Behavioural checks
 
 ```sh
@@ -354,8 +391,10 @@ of closures, promises, lexical capture, indexing, copy-on-modify and loops;
 that capability probes fail and nothing survives an input; recovery after
 syntax errors, the heap cap, unbounded recursion, the budget and the
 vector-heavy loops above (three rounds each); that a loop within budget
-runs to completion with the same answer every time; and the `:` cap,
-including that its private environment is unreachable. They use fixed,
+runs to completion with the same answer every time; the `:` cap,
+including that its private environment is unreachable; and that the
+dictionary and the seeds spell every allowlisted name and each seed runs
+to its end (see above). They use fixed,
 harmless inputs, force the 8 MiB heap, and need to be built without
 `-DNDEBUG`. Against a stock R the budget checks still pass, just more
 slowly, since the CPU backstop takes over from the poll interval.

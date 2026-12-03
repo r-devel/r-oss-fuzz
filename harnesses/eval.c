@@ -67,6 +67,9 @@ static clock_t eval_cpu_start;
  * the input inherit only the restricted environment.  `:`, seq_len,
  * seq.int, `attr<-` and `attributes<-` are provided separately, through
  * wrappers (below); class<- and oldClass<- not at all.
+ *
+ * The fuzzer calls only what dictionaries/eval.dict and seeds/eval spell
+ * out, so a name added here goes there too; tests/eval.c fails otherwise.
  */
 static const char *const eval_primitives[] = {
     "{", "(", "if", "for", "while", "repeat", "break", "next",
