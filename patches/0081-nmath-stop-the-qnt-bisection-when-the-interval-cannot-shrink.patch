@@ -10,7 +10,7 @@ loop never ends: qt(1e-20, df = 1000, ncp = 9) does not return, and
 neither does qt(-6.5e-275, df = 1.78e-307, ncp = 18, lower.tail = FALSE,
 log.p = TRUE) (oss-fuzz testcase 4664331198070784).
 
-Upstream status: r-devel/r-svn PR #570 (no Bugzilla report yet).
+Upstream status: r-devel/r-svn PR #570, R Bugzilla 19397.
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 
