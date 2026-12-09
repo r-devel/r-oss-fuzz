@@ -1,0 +1,33 @@
+Give the argument switch in latexToUtf8() a default branch, so the latex
+target stops timing out on an accent macro followed by \verb or by a
+definition.
+
+To collect the arguments of a known macro, latexToUtf8()
+(src/library/tools/R/parseLatex.R) loops over the items after it with a
+switch() on the item's tag.  The switch had no branch for VERB and
+DEFINITION items, so for those nothing changed and the loop looked at
+the same item forever
+(tools::latexToUtf8(tools::parseLatex("\\'\\verb|e|")), found by the latex
+target before it went to OSS-Fuzz).  Such an item is now taken as the
+argument, unchanged.
+
+Upstream status: r-devel/r-svn PR #582 (no Bugzilla report yet).
+Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
+it as already-applied in the meantime, which is harmless).
+
+--- a/src/library/tools/R/parseLatex.R
++++ b/src/library/tools/R/parseLatex.R
+@@ -152,7 +152,12 @@ latexToUtf8 <- function(x)
+ 			    k <- k+1L
+ 			    getNext <- TRUE
+ 			},
+-			NULL = stop("Internal error:  NULL tag", domain = NA))
++			NULL = stop("Internal error:  NULL tag", domain = NA),
++			{ # VERB or DEFINITION: an argument, but nothing to translate
++			    args[[k]] <- nextobj
++			    k <- k+1L
++			    getNext <- TRUE
++			})
+ 		}
+ 		index <- a
+ 		for (i1 in seq_along(args)) {

@@ -55,6 +55,7 @@ docker/base/      base image holding a prebuilt, instrumented R
 | `character`    | character widths, substrings, quoting, names, and raw conversion |
 | `coerce`       | string→type conversion (`as.numeric`, `as.complex`, `as.logical`, `type.convert`) |
 | `colors`       | `col2rgb` / `palette` / `rgb` / `hsv` / `hcl` / `gray` — colour-string parsing and numeric colour construction (grDevices `colors.c`) |
+| `compress`     | `memCompress`, writes through `gzfile` / `bzfile` / `xzfile` / `zstdfile` / `gzcon`, and lazy-load database records, each as a round trip that must return the payload unchanged — the write side of `connections.c` and the bundled libdeflate and zstd compressors |
 | `connections`  | `file(encoding=)`, `gzfile`/`bzfile`/`xzfile`/`zstdfile`, `gzcon`, `rawConnection` — the connection layer's readers and re-encoding (`connections.c`) |
 | `datetime`     | `strptime` / `as.Date` / `as.POSIXct` / `as.POSIXlt` (`Rstrptime.h`, `datetime.c`) |
 | `dcf`          | `read.dcf()` — DESCRIPTION and PACKAGES metadata parsing |
@@ -63,11 +64,16 @@ docker/base/      base image holding a prebuilt, instrumented R
 | `eval`         | evaluation of R source over an allowlist of primitives, byte-compiled first as a session's code would be — closures, promises, scoping, control flow, vector indexing and arithmetic, attributes and S3 dispatch to the input's own methods (`eval.c` including `bcEval`, `envir.c`, `subset.c`, `subassign.c`, `arithmetic.c`, `attrib.c`, `objects.c`); see [`docs/eval.md`](./docs/eval.md) |
 | `format`       | `format` / `formatC` / `prettyNum` / `print` — number and string formatting (`format.c`, `paste.c`, `print*.c`) |
 | `formula`      | `terms` / `update.formula` / `model.frame` / `model.matrix` and `D` / `deriv` — formula expansion, contrasts and symbolic differentiation (stats `model.c`, `deriv.c`) |
+| `graphics`     | base graphics on the `pdf`, `postscript` and `pictex` devices — points, lines, polygons, axes, images, contours, `persp`, X-splines, `par` and `layout` at fuzzed coordinates (graphics `plot.c`, `graphics.c`, `par.c`, `plot3d.c`, `engine.c`, grDevices `devPS.c`) |
 | `grep`         | the PCRE2 regex engine (`perl = TRUE`) through every `grep.c` entry point, plus `grepRaw()` |
+| `htest`        | exact tests — `fisher.test` on r x c tables, `mantelhaen.test`, `loglin`, `psmirnov` / `ks.test`, `ansari.test`, Kendall and Spearman `cor.test`, `r2dtable` (stats `fexact.c`, `d2x2xk.c`, `loglin.c`, `ks.c`, `ansari.c`, `kendall.c`, `prho.c`, `rcont.c`) |
 | `io`           | `readBin()` / `writeBin()` — typed binary I/O over raw vectors |
+| `latex`        | `tools::parseLatex()` with `deparseLatex()` and `latexToUtf8()` — the LaTeX parser behind `bibentry` formatting (`gramLatex.y`) |
 | `load`         | `load()` of `.RData` files — the v2/v3 path (`loadFromConn2`, `RestoreToEnv`; shares the deserializer with `unserialize`) and the pre-R-1.4 ASCII/binary/XDR readers in `saveload.c` that nothing else exercises |
 | `nmath`        | the `d`/`p`/`q` functions of every distribution and the special functions (gamma, beta, `psigamma`, `choose`, Bessel) on raw doubles — convergence and work-array sizing in `src/nmath` |
+| `optim`        | `optim` (every method), `optimHess`, `nlm`, `nlminb`, `optimize`, `uniroot` and `integrate`, with objectives that misbehave — the optimizers and quadrature in `src/appl` (`lbfgsb.c`, `uncmin.c`, `optim.c`, `integrate.c`) and stats (`optimize.c`, `port.c`) |
 | `parse`        | `R_ParseVector` — the lexer/parser                     |
+| `plotmath`     | text in graphics — plotmath expressions, the Hershey vector fonts, string metrics, and the devices' re-encoding of strings into a font's encoding (`plotmath.c`, `g_cntrlify.c`, `engine.c`, grDevices `devPS.c`) |
 | `rd`           | `tools::parse_Rd()` — R documentation markup parsing  |
 | `readtable`    | `read.table` / `read.csv` / `count.fields` / `write.table` — the header pre-reader, field counter and quoting writer in utils `io.c` that `scan` never reaches |
 | `scan`         | `scan()` — the delimited-text parser (`scan.c`)        |
@@ -123,8 +129,8 @@ whose cost, not just its depth, grows with nesting is `deparse` (its
 output is quadratic in the depth), which `instrumentation/0005` makes
 poll so the `eval` target's budget can end it.
 
-Targets whose R entry point only takes a path (`load`, `zip`, `connections`)
-stage each input in one per-process scratch file under the temp directory
+Targets whose R entry point only takes a path (`load`, `zip`, `connections`,
+`compress`) stage each input in one per-process scratch file under the temp directory
 (`fuzz_scratch_file` / `fuzz_write_scratch` in `common.h`) rather than
 passing a raw vector.
 

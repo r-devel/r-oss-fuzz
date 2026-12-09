@@ -1,0 +1,155 @@
+#
+# libFuzzer dictionary for the plotmath target.
+#
+# The names plotmath.c gives a meaning to (its tables of binary and
+# relational operators, accents, styles, delimiters, big operators and
+# symbols), the Hershey fonts' escape sequences, and a few multibyte
+# strings for the devices' re-encoding.  Escapes must be \\, \" or \xHH
+# only.
+#
+
+# Layout
+"frac("
+"over("
+"atop("
+"sqrt("
+"paste("
+"list("
+"group("
+"bgroup("
+"abs("
+"phantom("
+"vphantom("
+"underline("
+"x[i]"
+"^2"
+
+# Big operators
+"sum("
+"prod("
+"integral("
+"union("
+"intersect("
+"lim("
+"min("
+"max("
+"inf("
+"sup("
+
+# Accents
+"hat("
+"widehat("
+"tilde("
+"widetilde("
+"bar("
+"dot("
+"ring("
+
+# Styles and fonts
+"plain("
+"italic("
+"bold("
+"bolditalic("
+"symbol("
+"displaystyle("
+"textstyle("
+"scriptstyle("
+"scriptscriptstyle("
+
+# Operators
+"%+-%"
+"%/%"
+"%*%"
+"%.%"
+"%~~%"
+"%==%"
+"%prop%"
+"%~%"
+"%<->%"
+"%->%"
+"%<-%"
+"%up%"
+"%down%"
+"%<=>%"
+"%=>%"
+"%<=%"
+"%dblup%"
+"%dbldown%"
+"%subset%"
+"%subseteq%"
+"%notsubset%"
+"%supset%"
+"%supseteq%"
+"%in%"
+"%notin%"
+"=="
+"!="
+"<="
+">="
+"~~"
+
+# Delimiters
+"lceil"
+"rceil"
+"lfloor"
+"rfloor"
+"langle"
+"rangle"
+"\"(\""
+"\"]\""
+"\"{\""
+"\"|\""
+"\"||\""
+"\".\""
+
+# Symbols
+"alpha"
+"Omega"
+"theta1"
+"Upsilon1"
+"infinity"
+"partialdiff"
+"nabla"
+"degree"
+"minute"
+"second"
+"cdots"
+"ldots"
+"aleph"
+"..."
+
+# Hershey escapes: Greek, glyph numbers, symbols, sub- and superscripts,
+# marks and returns
+"\\*a"
+"\\*W"
+"\\#H0844"
+"\\#J3021"
+"\\pl"
+"\\mi"
+"\\mu"
+"\\di"
+"\\if"
+"\\sp"
+"\\ep"
+"\\sb"
+"\\eb"
+"\\mk"
+"\\rt"
+"\\r1"
+"\\/2"
+"\\^2"
+
+# Multibyte text: Latin-1 and UTF-8 letters, a symbol outside every
+# single-byte encoding, a supplementary-plane character, truncated and
+# invalid sequences
+"\xE9"
+"\xC3\xA9"
+"\xE2\x82\xAC"
+"\xCE\xB1"
+"\xE6\x97\xA5"
+"\xF0\x9F\x98\x80"
+"\xE2\x88\x92"
+"\xC3"
+"\xE2\x82"
+"\xFF\xFE"
+"\x0A"
