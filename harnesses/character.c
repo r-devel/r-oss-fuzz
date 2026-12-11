@@ -34,8 +34,23 @@
 #define NEED_XL     0x04
 #define NEED_AUX    0x08
 #define NEED_AUXU   0x10
-#define NEED_REGEX  0x20   /* aux is a regex: apply the repeat guard */
+#define NEED_REGEX  0x20   /* aux is a PCRE2 pattern: bound the match */
 #define NEED_CHARTR 0x40   /* aux is a chartr spec: apply the table guard */
+
+/*
+ * Longest subject a perl = TRUE strsplit() slot is handed.
+ *
+ * PCRE2 retries a failed match from every position of the subject, and
+ * its match limit counts the backtracking steps of one such attempt (see
+ * fuzz_pcre_limit).  A step can compare a literal run as long as what is
+ * left of the subject, so the work is cubic in the subject's length
+ * before the limit has a say: a pattern of 104 spaces, " *" and 3610
+ * more spaces before a "-", as one alternative of two, split 13 KB of
+ * spaces in 252 s in release R, without an error (oss-fuzz testcase
+ * 6436053945483264).  Under ASAN, the slowest pattern of that kind
+ * tried took 0.9 s on 1024 bytes.
+ */
+#define FUZZ_MAX_SPLIT_SUBJECT 1024
 
 /*
  * Guard against chartr()'s range expansion.
@@ -328,9 +343,19 @@ int fuzz_target_run(const uint8_t *data, size_t size)
         }
     }
 
-    /* TRE duplicates the AST for counted repeats; see common.h. */
-    if ((need & NEED_REGEX) && fuzz_repeat_product_excessive(aux))
-        return 0;
+    char limited[FUZZ_PCRE_PREFIX_MAX + FUZZ_MAX_INPUT];
+    if (need & NEED_REGEX) {
+        /* The repeat guard was written for TRE; see harnesses/grep.c. */
+        if (fuzz_repeat_product_excessive(aux))
+            return 0;
+
+        size_t length = strlen(subject);
+        if (length > FUZZ_MAX_SPLIT_SUBJECT)
+            return 0;
+        if (!fuzz_pcre_limit(limited, sizeof(limited), aux, length + 1))
+            return 0;
+        aux = limited;
+    }
     if ((need & NEED_CHARTR) && fuzz_chartr_table_excessive(aux))
         return 0;
 
