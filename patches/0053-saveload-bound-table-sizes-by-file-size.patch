@@ -8,8 +8,9 @@ environment is followed by at least one item, and an item occupies at
 least a byte in every format, so reject counts larger than what is left
 of the file (fstat/ftell, regular files only).
 
-This patch is generated on top of 0029, which already adds the
-<sys/stat.h> include; the upstream PR carries that include itself.
+Carried in part: this patch is generated on top of 0029, which already
+adds the <sys/stat.h> include; the upstream PR carries that include
+itself.
 
 The upstream PR also adds a regression test (tests/reg-tests-1e.R), not
 carried here.

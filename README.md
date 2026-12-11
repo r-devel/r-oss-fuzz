@@ -42,7 +42,9 @@ tests/, scripts/  standalone checks of a harness's boundaries (tests/eval.c),
                   OSS-Fuzz sessions and the open testcases (needs an
                   oss-fuzz.com session cookie, see its header);
                   scripts/sync-compiler.sh regenerates features/0001
-                  from its upstream pull request
+                  from its upstream pull request;
+                  scripts/check-carries.py compares each patches/ entry
+                  with the upstream pull request it cites
 .clusterfuzzlite/ ClusterFuzzLite build definition (fuzzing from this repo's CI)
 docker/base/      base image holding a prebuilt, instrumented R
 ```
@@ -237,6 +239,15 @@ is deleted once the fix is in trunk; the CI check below reports a patch that
 has become redundant for exactly that reason. Note that merging a fix here
 also marks the corresponding OSS-Fuzz finding as verified and starts its
 public disclosure clock.
+
+Most patches are copies of an `r-devel/r-svn` pull request, named on the
+header's `Upstream status:` line, and the CI check does not notice when the
+two drift apart: a pull request revised after review still leaves a patch
+that applies. `scripts/check-carries.py` compares each patch with its pull
+request's current diff and reports the pull request's state and whether it
+still merges (needs `gh`; see its header). A patch that carries less than
+its pull request on purpose, beyond the regression test and the NEWS entry,
+says so with a `Carried in part:` header line.
 
 **`features/`** carries upstream proposals that have not landed, because
 they make fuzzing faster. Each is generated from its pull request by a
