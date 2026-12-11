@@ -46,8 +46,17 @@ static const char *const sources[N_CALLS] = {
     "function(p, x) gsub(p, \"\\\\U\\\\1\", x, perl = TRUE)",
 };
 
+/* The slots that match with PCRE2.  Keep in step with sources[]. */
+static const int perl[N_CALLS] = {
+    1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1,
+};
+
 static SEXP x_pat;
 static SEXP calls[N_CALLS];
+
+/* Positions a match is tried from across the subjects; see
+ * fuzz_pcre_limit. */
+static size_t subject_starts;
 
 int fuzz_target_init(int *argc, char ***argv)
 {
@@ -61,6 +70,8 @@ int fuzz_target_init(int *argc, char ***argv)
     SET_STRING_ELT(x, 2, Rf_mkChar("the quick brown fox jumps over the lazy dog"));
     SET_STRING_ELT(x, 3, Rf_mkChar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"));
     SET_STRING_ELT(x, 4, Rf_mkChar(""));
+    for (int i = 0; i < 5; i++)
+        subject_starts += strlen(CHAR(STRING_ELT(x, i))) + 1;
 
     /* Reusable pattern container -- each iteration swaps the CHARSXP. */
     Rf_protect(x_pat = Rf_allocVector(STRSXP, 1));
@@ -96,9 +107,18 @@ int fuzz_target_run(const uint8_t *data, size_t size)
     if (fuzz_repeat_product_excessive(buf))
         return 0;
 
-    if (!fuzz_set_string(x_pat, buf))
+    int slot = data[0] % N_CALLS;
+    char limited[FUZZ_PCRE_PREFIX_MAX + FUZZ_MAX_INPUT];
+    const char *pattern = buf;
+    if (perl[slot]) {
+        if (!fuzz_pcre_limit(limited, sizeof(limited), buf, subject_starts))
+            return 0;
+        pattern = limited;
+    }
+
+    if (!fuzz_set_string(x_pat, pattern))
         return 0;
 
-    fuzz_eval_silent(calls[data[0] % N_CALLS], R_GlobalEnv);
+    fuzz_eval_silent(calls[slot], R_GlobalEnv);
     return 0;
 }
