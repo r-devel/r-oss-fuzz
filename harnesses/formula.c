@@ -139,6 +139,11 @@ local({
  * where both are bounded versions, to 1000 elements or levels (a
  * factor's contrast matrix has its levels squared in cells); `:` is
  * bounded on the first element of each argument, as in the eval target.
+ * interaction() builds its levels from the last argument backwards, so
+ * its bound is on every partial product from that end: an argument
+ * without levels, like +f, makes the full product zero while the levels
+ * pasted before it is reached number in the millions (oss-fuzz testcase
+ * 5969437843587072: 11376288 of them, 15 s in release R).
  * model.matrix() then gives each term the product of its variables'
  * widths in columns, a factor's levels or a matrix's columns (seven
  * factor() variables in one term made 944785), so the slot stops before
@@ -166,10 +171,11 @@ local({
         if (length(args) == 1L && is.list(args[[1L]]))
             args <- args[[1L]]
         n <- 1
-        for (a in args)
+        for (a in rev(args)) {
             n <- n * nlevels(as.factor(a))
-        if (n > 1000)
-            stop("too many levels for the formula target")
+            if (n > 1000)
+                stop("too many levels for the formula target")
+        }
         base::interaction(...)
     }
     function(e, v, fo, data) {
