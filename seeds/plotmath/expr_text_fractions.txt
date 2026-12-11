@@ -1,0 +1,2 @@
+3¤frac(alpha^2, sqrt(x[i])) * integral(f(t) * dt, 0, infinity)
+bar(x) == sum(x[i], i == 1, n) / n

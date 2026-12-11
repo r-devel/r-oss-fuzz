@@ -1,0 +1,5 @@
+# The harness rejects inputs over 515 bytes, three header bytes and 64
+# doubles (FUZZ_MAX_INPUT in harnesses/optim.c); tell libFuzzer so it
+# does not spend mutations on inputs that will be skipped.
+[libfuzzer]
+max_len = 515

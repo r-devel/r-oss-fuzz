@@ -1,0 +1,5 @@
+0\newcommand{\foo}[2]{#1 and #2}
+\def\bar#1{[#1]}
+\let\baz\foo
+\newenvironment{env}[1]{begin #1}{end}
+\foo{a}{b} \begin{env}{x}y\end{env}

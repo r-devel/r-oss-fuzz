@@ -1,0 +1,5 @@
+# The harness rejects inputs over 4099 bytes, three header bytes and 4
+# KiB of text (FUZZ_MAX_INPUT in harnesses/plotmath.c); tell libFuzzer
+# so it does not spend mutations on inputs that will be skipped.
+[libfuzzer]
+max_len = 4099

@@ -1,0 +1,3 @@
+Sôplain(a) * italic(b) * bold(c) * bolditalic(d) * symbol("m")
+displaystyle(sum(x)) * textstyle(y) * scriptstyle(z) * scriptscriptstyle(w)
+underline(u) ~ widehat(xyz) ~ widetilde(ab) ~ dot(x) ~ ring(y) ~ hat(z) ~ tilde(w)

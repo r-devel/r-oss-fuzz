@@ -1,0 +1,26 @@
+Signal an error in CreateAtVector() for nint < 1 on a log axis, so the
+graphics target stops crashing with an arithmetic exception in
+axTicks(nintLog = 0).
+
+For axp[3] = 1 the log branch of CreateAtVector() (src/main/plot.c)
+computes the decades per tick as i / nint.  axisTicks() and axTicks()
+pass nint on unchecked, so nint = 0 is an integer division by zero:
+SIGFPE on x86_64, a silent 0 on arm64
+(grDevices::axisTicks(c(0, 10), log = TRUE, nint = 0), found by the
+graphics target in the CIFuzz run of the pull request that added it).
+
+Upstream status: r-devel/r-svn PR #587 (no Bugzilla report yet).
+Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
+it as already-applied in the meantime, which is harmless).
+
+--- a/src/main/plot.c
++++ b/src/main/plot.c
+@@ -133,6 +133,8 @@ SEXP CreateAtVector(double axp[], const double usr[], int nint, Rboolean logflag
+ 	case 1: /* large range:	1	 * 10^k */
+ 	{
+ 	    i = (int)(floor(log10(axp[1])) - ceil(log10(axp[0])) + 0.25);
++	    if (nint < 1) /* a divisor below; also NA_INTEGER */
++		error("log - axis(), 'at' creation: invalid nint = %d", nint);
+ 	    // want nint intervals, i.e. typically nint+1 breaks :
+ 	    int ne = i / nint;
+ 	    /* for nint breaks, i.e. typically nint-1 intervals, would be

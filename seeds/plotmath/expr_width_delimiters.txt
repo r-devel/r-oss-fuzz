@@ -1,0 +1,4 @@
+z¨group("(", list(a, b), "]") * bgroup("{", atop(n, k), "}")
+group(lceil, x, rceil) + group(lfloor, y, rfloor) + abs(z)
+lim(f(x), x %->% 0) >= min(g, h)
+max(i) != inf(j) * sup(k)

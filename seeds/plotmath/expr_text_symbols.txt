@@ -1,0 +1,4 @@
+sDlist(alpha, beta, Gamma, Omega, infinity, partialdiff, nabla, degree, minute, second)
+cdots + ldots - 32 * degree ~ paste("a", b, 3) ~~ phantom(0) * vphantom(x)
+x[i]^2 * y[j][k] ^ z ^ w
+sqrt(x, 3) + over(a, b) + union(A[i], i == 1, n)

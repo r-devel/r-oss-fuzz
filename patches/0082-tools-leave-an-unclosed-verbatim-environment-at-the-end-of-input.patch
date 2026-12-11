@@ -1,0 +1,47 @@
+Leave verbatim mode in mkVerbEnv() when the input ends, so the latex
+target stops running out of memory on a verbatim environment that is
+never closed.
+
+Inside a verbatim environment the lexer (src/library/tools/src/gramLatex.y)
+hands every call to mkVerbEnv(), which leaves verbatim mode only at the
+closing \end{...}.  At the end of the input it returned the text so far as
+a VERB token and stayed in verbatim mode, so every later call returned
+one more empty VERB: the parser never saw END_OF_INPUT and added items
+to the environment until memory ran out
+(tools::parseLatex("\\begin{verbatim}"), found by the latex target before
+it went to OSS-Fuzz).  gramLatex.c is regenerated with bison 3.8.2.
+
+Upstream status: r-devel/r-svn PR #581 (no Bugzilla report yet).
+Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
+it as already-applied in the meantime, which is harmless).
+
+--- a/src/library/tools/src/gramLatex.c
++++ b/src/library/tools/src/gramLatex.c
+@@ -3124,6 +3124,12 @@ static int mkVerbEnv(void)
+     	    xxungetc(*(--bp));    	    
+ 	RELEASE_SV(parseState.xxInVerbEnv);
+     	parseState.xxInVerbEnv = NULL;
++    } else {
++	/* The input ended inside the environment: leave it, so that the
++	   next token is END_OF_INPUT and not one more (empty) VERB. */
++	xxungetc(c);
++	RELEASE_SV(parseState.xxInVerbEnv);
++	parseState.xxInVerbEnv = NULL;
+     }
+     	    
+     PRESERVE_SV(yylval = mkString2(stext, bp - stext));
+--- a/src/library/tools/src/gramLatex.y
++++ b/src/library/tools/src/gramLatex.y
+@@ -1150,6 +1150,12 @@ static int mkVerbEnv(void)
+     	    xxungetc(*(--bp));    	    
+ 	RELEASE_SV(parseState.xxInVerbEnv);
+     	parseState.xxInVerbEnv = NULL;
++    } else {
++	/* The input ended inside the environment: leave it, so that the
++	   next token is END_OF_INPUT and not one more (empty) VERB. */
++	xxungetc(c);
++	RELEASE_SV(parseState.xxInVerbEnv);
++	parseState.xxInVerbEnv = NULL;
+     }
+     	    
+     PRESERVE_SV(yylval = mkString2(stext, bp - stext));

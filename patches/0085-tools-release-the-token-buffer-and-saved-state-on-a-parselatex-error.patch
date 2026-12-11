@@ -1,0 +1,76 @@
+Free the token buffer on the error returns of mkVerb2(), and let
+parseLatex() signal a parse error after PopState(), so the latex target
+stops reporting a leak for a long \Sexpr argument that is never closed.
+
+mkVerb2() (src/library/tools/src/gramLatex.y) collects the argument of
+\Sexpr in a 128-byte stack buffer and moves to a malloc()ed one when
+the text outgrows it; its two error returns left without freeing it
+(tools::parseLatex(paste0("\\Sexpr{", strrep(" ", 1000))), found by the
+latex target under LeakSanitizer before it went to OSS-Fuzz).
+ParseLatex() also signalled the error before parseLatex() could call
+PopState(), so every later failed parse kept one malloc()ed copy of the
+parser state: reachable memory, which grows for the life of the
+process.  gramLatex.c is regenerated with bison 3.8.2.
+
+Upstream status: r-devel/r-svn PR #585 (no Bugzilla report yet).
+Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
+it as already-applied in the meantime, which is harmless).
+
+--- a/src/library/tools/src/gramLatex.c
++++ b/src/library/tools/src/gramLatex.c
+@@ -2694,9 +2694,7 @@ static SEXP ParseLatex(ParseStatus *status, SEXP srcfile)
+     RELEASE_SV(parseState.Value);
+     UNPROTECT(1); /* parseState.mset */
+     
+-    if (*status == PARSE_ERROR)
+-	error("%s", ParseErrorMsg);
+-
++    /* parseLatex() signals a parse error, once it has called PopState() */
+     return parseState.Value;
+ }
+ 
+@@ -3077,6 +3075,7 @@ static int mkVerb2(const char *s, int c)
+ 	char buffer[PARSE_ERROR_SIZE];
+ 	snprintf(buffer, sizeof(buffer), "unexpected '}'\n'%s' has no argument", macro);
+ 	yyerror(buffer);
++	if(st1) free(st1);
+ 	return ERROR;
+     } else if (c != '{') { /* it's a one-character argument */
+ 	TEXT_PUSH(c);
+@@ -3093,6 +3092,7 @@ static int mkVerb2(const char *s, int c)
+ 	char buffer[PARSE_ERROR_SIZE];
+ 	snprintf(buffer, sizeof(buffer), "unexpected END_OF_INPUT\n'%s' is still open", macro);
+ 	yyerror(buffer);
++	if(st1) free(st1);
+ 	return ERROR;
+     } else
+ 	TEXT_PUSH(c);
+--- a/src/library/tools/src/gramLatex.y
++++ b/src/library/tools/src/gramLatex.y
+@@ -720,9 +720,7 @@ static SEXP ParseLatex(ParseStatus *status, SEXP srcfile)
+     RELEASE_SV(parseState.Value);
+     UNPROTECT(1); /* parseState.mset */
+     
+-    if (*status == PARSE_ERROR)
+-	error("%s", ParseErrorMsg);
+-
++    /* parseLatex() signals a parse error, once it has called PopState() */
+     return parseState.Value;
+ }
+ 
+@@ -1103,6 +1101,7 @@ static int mkVerb2(const char *s, int c)
+ 	char buffer[PARSE_ERROR_SIZE];
+ 	snprintf(buffer, sizeof(buffer), "unexpected '}'\n'%s' has no argument", macro);
+ 	yyerror(buffer);
++	if(st1) free(st1);
+ 	return ERROR;
+     } else if (c != '{') { /* it's a one-character argument */
+ 	TEXT_PUSH(c);
+@@ -1119,6 +1118,7 @@ static int mkVerb2(const char *s, int c)
+ 	char buffer[PARSE_ERROR_SIZE];
+ 	snprintf(buffer, sizeof(buffer), "unexpected END_OF_INPUT\n'%s' is still open", macro);
+ 	yyerror(buffer);
++	if(st1) free(st1);
+ 	return ERROR;
+     } else
+ 	TEXT_PUSH(c);
