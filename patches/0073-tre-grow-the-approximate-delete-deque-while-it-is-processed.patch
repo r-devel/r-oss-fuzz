@@ -24,6 +24,9 @@ r-devel/r-svn PR #537 re-vendors that branch (no Bugzilla report yet).
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 
+Carried in part: the pull request re-vendors the whole r-integration
+branch, which also changes R_changes, tre-config.h and R-admin.
+
 diff --git a/src/extra/tre/tre-match-approx.c b/src/extra/tre/tre-match-approx.c
 index bb0af40438..8ec45b0cda 100644
 --- a/src/extra/tre/tre-match-approx.c
