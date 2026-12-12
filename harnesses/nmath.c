@@ -30,7 +30,13 @@
  * and 1e170, about where the variance overflows; so its mean is kept
  * under 1e6 and 1e150 respectively.  The non-central densities sum a series
  * whose length grows with the square root of ncp (dchisq: 0.6 s at
- * ncp = 1e16, over 15 s at 1e20), so ncp is kept under 1e10.
+ * ncp = 1e16, over 15 s at 1e20), so ncp is kept under 1e10.  The Bessel
+ * functions fill an array with every order up to nu for each value, and
+ * R takes nu up to 1e9 (1e7 for besselY): under ASAN an input of 64
+ * values took 0.2 s at nu = 1e5, 3 to 6 s at 1e6, 12 to 27 s at 1e7 and
+ * over a minute at 1e8, so nu between 1e5 and 1e9 is left out.  Past
+ * 1e9 R refuses the order before it sizes the array, which is the check
+ * worth fuzzing, so those, and NaN, still go through.
  */
 
 #include <stdint.h>
@@ -97,6 +103,8 @@ local({
                 return(NULL)
         }
         if (s$dist == "signrank" && !(abs(p[1L]) <= 1000))
+            return(NULL)
+        if (startsWith(s$dist, "bessel") && isTRUE(abs(p[1L]) > 1e5 && abs(p[1L]) <= 1e9))
             return(NULL)
         if (s$dist == "wilcox" && !all(abs(p) <= 200))
             return(NULL)

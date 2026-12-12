@@ -13,6 +13,7 @@
  *   fuzz_scratch_file()      - Per-process temp file for path-only entry points
  *   fuzz_write_scratch()     - Rewrite that file with the current input
  *   fuzz_repeat_product_excessive() - Guard against TRE repeat blowup
+ *   fuzz_pcre_limit()        - Lower PCRE2's match limit for a fuzzed pattern
  *   LLVMFuzzerInitialize / LLVMFuzzerTestOneInput - forward to the
  *       harness's fuzz_target_init / fuzz_target_run on the R thread
  *
@@ -900,6 +901,59 @@ static int fuzz_repeat_product_excessive(const char *pattern)
     }
 
     return 0;
+}
+
+/*
+ * Lower PCRE2's match limit for a fuzzed perl = TRUE pattern.
+ *
+ * PCRE2 gives up on a match after 10 million backtracking steps, and R
+ * keeps that default.  A step is not a unit of time: each one copies the
+ * offsets of every capture group, so with 5436 groups the limit took
+ * 15 s to reach, per subject, in release R (oss-fuzz testcase
+ * 6692299724357632, 18 KB of "v()()d").  And the steps are counted from
+ * zero for each position of the subject a match is tried from, so the
+ * limit bounds one attempt, not the call.
+ *
+ * R has no setting for the limit, but a pattern can lower it with a
+ * leading (*LIMIT_MATCH=n), so the harness puts one in front, with n
+ * such that starts attempts of n steps each stay within FUZZ_PCRE_WORK;
+ * R then warns "match limit exceeded" as it does at the default.  The
+ * unit of work is one group's offsets copied, and a step costs
+ * FUZZ_PCRE_STEP of them besides: under ASAN, 1e7 steps took 0.11 s
+ * with no group and 1.5e6 steps took 0.94 s with 1000.  Every "(" is
+ * counted as a group, which can only lower the limit.  The last such
+ * setting in a pattern is the one PCRE2 uses, so a pattern that brings
+ * its own is refused.
+ *
+ * starts is the number of positions the call's subjects have between
+ * them.  What one step compares, a literal run or a back reference, is
+ * as long as the subject allows: a harness that also takes the subject
+ * from the input has to bound its length.
+ *
+ * Returns 0 for a refused pattern, or one that does not fit in out.
+ */
+#define FUZZ_PCRE_WORK 5e8
+#define FUZZ_PCRE_STEP 14
+#define FUZZ_PCRE_MAX_LIMIT 100000
+#define FUZZ_PCRE_PREFIX_MAX sizeof("(*LIMIT_MATCH=100000)")
+
+static int fuzz_pcre_limit(char *out, size_t out_size, const char *pattern, size_t starts)
+{
+    if (strstr(pattern, "(*LIMIT_MATCH=") != NULL)
+        return 0;
+
+    size_t groups = 0;
+    for (const char *p = pattern; *p != '\0'; p++)
+        groups += *p == '(';
+
+    double limit = FUZZ_PCRE_WORK / ((double)starts * (double)(groups + FUZZ_PCRE_STEP));
+    if (limit > FUZZ_PCRE_MAX_LIMIT)
+        limit = FUZZ_PCRE_MAX_LIMIT;
+    if (limit < 1)
+        limit = 1;
+
+    int n = snprintf(out, out_size, "(*LIMIT_MATCH=%d)%s", (int)limit, pattern);
+    return n >= 0 && (size_t)n < out_size;
 }
 
 /*

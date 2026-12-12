@@ -24,10 +24,13 @@
 #define FUZZ_MAX_INPUT (1024 * 64)
 #define N_CALLS 20
 
-/* Most cells a padding slot may be handed (see cell_bound).  The cost of
- * a cell grows with the number of columns: under ASAN, 1M cells took 2 s
- * as 250 columns and 12 s as 30000, the widest a 64 KiB input allows,
- * and 4M took 18 s as 30000 columns. */
+/* Most columns a reader slot may be handed (see table_bound).  A column
+ * costs about 0.3 ms under ASAN however few the rows: one line of 30000
+ * fields, the widest a 64 KiB input allows, took 10 s, and 4096 take 1 s. */
+#define FUZZ_MAX_COLUMNS 4096
+
+/* Most cells a padding slot may be handed.  Under ASAN, 1M cells took 1
+ * to 3 s at any width within FUZZ_MAX_COLUMNS. */
 #define FUZZ_MAX_CELLS (1024 * 1024)
 
 /* Slot layout:
@@ -79,21 +82,26 @@ static const char *const sources[N_CALLS] = {
     "write.csv(d, nullfile(), fileEncoding = \"UTF-16LE\") }",
 };
 
-/* The slots whose reader pads short rows: fill = TRUE, given or by
- * default (read.csv, read.csv2, read.delim, and read.table() with
- * blank.lines.skip = FALSE).  Keep in step with sources[]. */
-static const int pads[N_CALLS] = {
-    0, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 1,     /* [0,12)  readers */
-    0, 0, 0,                                /* [12,15) count.fields() */
-    1, 1, 1, 1, 1,                          /* [15,20) readers into writers */
+/* What a slot makes of the text: COUNTS only counts fields, a READER
+ * builds a data frame, and a PADDER is a reader that pads short rows,
+ * with fill = TRUE given or by default (read.csv, read.csv2, read.delim,
+ * and read.table() with blank.lines.skip = FALSE).  Keep in step with
+ * sources[]. */
+enum { COUNTS, READER, PADDER };
+static const int kinds[N_CALLS] = {
+    READER, PADDER, PADDER, PADDER, PADDER, PADDER,     /* [0,12)  readers */
+    READER, PADDER, READER, READER, PADDER, PADDER,
+    COUNTS, COUNTS, COUNTS,                 /* [12,15) count.fields() */
+    PADDER, PADDER, PADDER, PADDER, PADDER, /* [15,20) readers into writers */
 };
 
 /*
- * Upper bound on the cells a padding slot makes of text.  With fill,
- * read.table() pads every row to the most fields in its first five
- * lines, so one wide line over many short ones is quadratic in the
- * input: 43 KB of tabs and carriage returns read as 10574 rows of 4458
- * columns, 47M cells (oss-fuzz testcase 6363833382535168).
+ * Upper bounds on the rows and columns a reader makes of text.  Every
+ * reader takes its columns from the most fields in the first five lines,
+ * and with fill it pads every row to that width, so one wide line over
+ * many short ones is quadratic in the input: 43 KB of tabs and carriage
+ * returns read as 10574 rows of 4458 columns, 47M cells (oss-fuzz
+ * testcase 6363833382535168).
  *
  * There are at most as many rows as physical lines, which \n and \r
  * each end.  A row has at most one field more than the bytes on its
@@ -106,7 +114,7 @@ static const int pads[N_CALLS] = {
  * lines, whatever each slot takes as its quotes.  Slot 11's three
  * col.names are the one width that is not counted.
  */
-static size_t cell_bound(const char *text)
+static void table_bound(const char *text, size_t *rows, size_t *columns)
 {
     size_t lines = 1, widest = 0, quoted = 0, ends = 0;
     int has_quote = 0;
@@ -131,7 +139,8 @@ static size_t cell_bound(const char *text)
         }
     }
 
-    return lines * (1 + (quoted > widest ? quoted : widest));
+    *rows = lines;
+    *columns = 1 + (quoted > widest ? quoted : widest);
 }
 
 static SEXP x_text;
@@ -171,8 +180,15 @@ int fuzz_target_run(const uint8_t *data, size_t size)
     memcpy(buffer, data + 1, size - 1);
     buffer[size - 1] = '\0';
     int slot = data[0] % N_CALLS;
-    if (pads[slot] && cell_bound(buffer) > FUZZ_MAX_CELLS)
-        return 0;
+    if (kinds[slot] != COUNTS) {
+        size_t rows, columns;
+        table_bound(buffer, &rows, &columns);
+
+        if (columns > FUZZ_MAX_COLUMNS)
+            return 0;
+        if (kinds[slot] == PADDER && rows * columns > FUZZ_MAX_CELLS)
+            return 0;
+    }
     if (!fuzz_set_string(x_text, buffer))
         return 0;
 
