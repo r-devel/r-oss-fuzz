@@ -1,0 +1,33 @@
+Make utils:::substr_with_tabs() keep a running total of the columns its
+tabs add, so the parse target stops timing out in getParseData().
+
+getParseData() rebuilds the text of every token whose parse data holds
+only a placeholder (strings, backquoted symbols and slots over ~1000
+bytes since PR#19204, r-svn 64b6e07255 of 2026-10-12; long comments
+before that) and calls substr_with_tabs() twice per token, over the
+token's whole line.  substr_with_tabs() recomputed cumsum() of the
+line's widths at every tab, so each call took time quadratic in the
+length of the line: 15 tab-filled 1000-byte strings on one line take
+3.3 s in plain R (0.04 s with this patch), and minutes under ASan,
+where about 30% of the parse target's sessions have ended in a timeout
+since 2026-12-12.
+
+Upstream status: r-devel/r-svn PR #598; R Bugzilla bug 19423.
+Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
+it as already-applied in the meantime, which is harmless).
+
+--- a/src/library/utils/R/sourceutils.R
++++ b/src/library/utils/R/sourceutils.R
+@@ -127,9 +127,10 @@ getSrcfile <- function(x) {
+ substr_with_tabs <- function(x, start, stop, tabsize = 8) {
+     widths <- rep_len(1, nchar(x))
+     tabs <- which(strsplit(x,"")[[1]] == "\t")
++    extra <- 0
+     for (i in tabs) {
+-	cols <- cumsum(widths)
+-	widths[i] <- tabsize - (cols[i] - 1) %% tabsize
++	widths[i] <- tabsize - (i - 1 + extra) %% tabsize
++	extra <- extra + widths[i] - 1
+     }
+     cols <- cumsum(widths)
+     start <- which(cols >= start)
