@@ -12,7 +12,7 @@ length of the line: 15 tab-filled 1000-byte strings on one line take
 where about 30% of the parse target's sessions have ended in a timeout
 since 2026-12-12.
 
-Upstream status: r-devel/r-svn PR #598 (no Bugzilla report yet).
+Upstream status: r-devel/r-svn PR #598; R Bugzilla bug 19423.
 Delete this patch once the fix lands in R trunk (ossfuzz.sh will report
 it as already-applied in the meantime, which is harmless).
 
