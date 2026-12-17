@@ -1,5 +1,5 @@
-Make utils:::substr_with_tabs() carry the column from tab to tab, so
-the parse target stops timing out in getParseData().
+Make utils:::substr_with_tabs() keep a running total of the columns its
+tabs add, so the parse target stops timing out in getParseData().
 
 getParseData() rebuilds the text of every token whose parse data holds
 only a placeholder (strings, backquoted symbols and slots over ~1000
@@ -18,21 +18,16 @@ it as already-applied in the meantime, which is harmless).
 
 --- a/src/library/utils/R/sourceutils.R
 +++ b/src/library/utils/R/sourceutils.R
-@@ -127,9 +127,15 @@ getSrcfile <- function(x) {
+@@ -127,9 +127,10 @@ getSrcfile <- function(x) {
  substr_with_tabs <- function(x, start, stop, tabsize = 8) {
      widths <- rep_len(1, nchar(x))
      tabs <- which(strsplit(x,"")[[1]] == "\t")
-+    ## carry the column from tab to tab: a cumsum() per tab is quadratic
-+    ## in the length of the line
-+    col <- 0 # width of x before character i
-+    prev <- 0
++    extra <- 0 # columns added by earlier tabs; a cumsum() per tab is quadratic
      for (i in tabs) {
 -	cols <- cumsum(widths)
 -	widths[i] <- tabsize - (cols[i] - 1) %% tabsize
-+	col <- col + (i - prev - 1)
-+	widths[i] <- tabsize - col %% tabsize
-+	col <- col + widths[i]
-+	prev <- i
++	widths[i] <- tabsize - (i - 1 + extra) %% tabsize
++	extra <- extra + widths[i] - 1
      }
      cols <- cumsum(widths)
      start <- which(cols >= start)
