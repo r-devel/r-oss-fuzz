@@ -1,21 +1,13 @@
-# load() magic numbers: current, pre-1.4.0, and the numeric-magic era
-magic_rda1="RDA1\x0a"
-magic_rdb1="RDB1\x0a"
-magic_rdx1="RDX1\x0a"
+# load() magic numbers (the formats before version 2 are defunct since r91114)
 magic_rda2="RDA2\x0a"
 magic_rdb2="RDB2\x0a"
 magic_rdx2="RDX2\x0a"
 magic_rda3="RDA3\x0a"
 magic_rdb3="RDB3\x0a"
 magic_rdx3="RDX3\x0a"
-magic_1971="1971\x0a"
-magic_1972="1972\x0a"
-magic_1975="1975\x0a"
-magic_1976="1976\x0a"
-magic_1977="1977\x0a"
 magic_too_new="RD"
 
-# ASCII-format tokens (both v1 NewAsciiLoad and v2/v3 ascii streams)
+# ASCII-format tokens of v2/v3 ascii streams
 ascii_na="NA"
 ascii_inf="Inf"
 ascii_ninf="-Inf"
