@@ -412,8 +412,10 @@ def main():
     parser.add_argument("--engine", choices=sorted(JOBS), default="libfuzzer")
     parser.add_argument("--by-day", action="store_true",
                         help="a row per target and day instead of totals")
-    parser.add_argument("--target", action="append", metavar="NAME",
-                        help="only this target, e.g. eval (repeatable)")
+    parser.add_argument("--target", action="extend", nargs="+",
+                        metavar="NAME",
+                        help="only these targets, e.g. eval parse "
+                             "(repeatable)")
     parser.add_argument("--no-testcases", action="store_true",
                         help="skip the open testcases")
     args = parser.parse_args()
