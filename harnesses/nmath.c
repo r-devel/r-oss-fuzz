@@ -23,12 +23,19 @@
  * slot skips those inputs rather than time out on them: phyper/qhyper
  * walk the support one term at a time (qhyper.c says "Slow, but safe"),
  * the signrank and wilcox count tables grow with the square of n
- * (m * n for wilcox) and take time to match.  qnbinom has two: with
+ * (m * n for wilcox) and take time to match.  qnbinom has three: with
  * size < 1 it searches in time linear in the quantile (0.3 s for
  * mu = 1e8, no answer within minutes for mu = 1e10, in R 4.6.1), and
  * for any size it never returns once mu passes somewhere between 1e150
  * and 1e170, about where the variance overflows; so its mean is kept
- * under 1e6 and 1e150 respectively.  The non-central densities sum a series
+ * under 1e6 and 1e150 respectively.  With size >= 1 it also slows with
+ * mu / size: for a size between 1 and about 2.5 each step of the search
+ * sums a pbeta series that grows with it (15 ms a step at 1e6, 2 to 10 s
+ * a value far in the upper tail), and for any size the search never
+ * returns past about 1e16, where size / (size + mu) rounds the other
+ * tail to 1 and pbeta's log upper tail comes out wrong (+760 for
+ * mu = 7.6e78).  So there the mean is also kept under 1e3 * size, where
+ * no value took over 0.08 s.  The non-central densities sum a series
  * whose length grows with the square root of ncp (dchisq: 0.6 s at
  * ncp = 1e16, over 15 s at 1e20), so ncp is kept under 1e10.  The Bessel
  * functions fill an array with every order up to nu for each value, and
@@ -99,7 +106,7 @@ local({
         if (s$kind == "q" && s$dist == "nbinom") {
             mean <- if (params[2L] == "mu") p[2L]
                     else p[1L] * (1 - p[2L]) / p[2L]
-            if (!(abs(mean) <= if (p[1L] >= 1) 1e150 else 1e6))
+            if (!(abs(mean) <= if (p[1L] >= 1) min(1e150, 1e3 * p[1L]) else 1e6))
                 return(NULL)
         }
         if (s$dist == "signrank" && !(abs(p[1L]) <= 1000))
