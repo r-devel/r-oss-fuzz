@@ -71,7 +71,7 @@ docker/base/      base image holding a prebuilt, instrumented R
 | `htest`        | exact tests — `fisher.test` on r x c tables, `mantelhaen.test`, `loglin`, `psmirnov` / `ks.test`, `ansari.test`, Kendall and Spearman `cor.test`, `r2dtable` (stats `fexact.c`, `d2x2xk.c`, `loglin.c`, `ks.c`, `ansari.c`, `kendall.c`, `prho.c`, `rcont.c`) |
 | `io`           | `readBin()` / `writeBin()` — typed binary I/O over raw vectors |
 | `latex`        | `tools::parseLatex()` with `deparseLatex()` and `latexToUtf8()` — the LaTeX parser behind `bibentry` formatting (`gramLatex.y`) |
-| `load`         | `load()` of `.RData` files — the v2/v3 path (`loadFromConn2`, `RestoreToEnv`; shares the deserializer with `unserialize`) and the pre-R-1.4 ASCII/binary/XDR readers in `saveload.c` that nothing else exercises |
+| `load`         | `load()` of `.RData` files — `loadFromConn2` and `RestoreToEnv` over a compressed or plain file (the deserializer is shared with `unserialize`; the formats before version 2 are defunct since r91114) |
 | `nmath`        | the `d`/`p`/`q` functions of every distribution and the special functions (gamma, beta, `psigamma`, `choose`, Bessel) on raw doubles — convergence and work-array sizing in `src/nmath` |
 | `optim`        | `optim` (every method), `optimHess`, `nlm`, `nlminb`, `optimize`, `uniroot` and `integrate`, with objectives that misbehave — the optimizers and quadrature in `src/appl` (`lbfgsb.c`, `uncmin.c`, `optim.c`, `integrate.c`) and stats (`optimize.c`, `port.c`) |
 | `parse`        | `R_ParseVector` — the lexer/parser                     |

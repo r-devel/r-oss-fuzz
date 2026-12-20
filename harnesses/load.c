@@ -1,19 +1,18 @@
 /*
  * libFuzzer harness for load() -- R's .RData reader.
  *
- * load() reads a five-byte magic and, for RD[ABX][2-9], hands the rest
- * of the file to the serialization code that unserialize() already
- * fuzzes.  Anything else falls through to .Internal(load()) and the
- * readers in src/main/saveload.c: the pre-R-1.4.0 formats (RDA1, RDB1,
- * RDX1 via NewAsciiLoad/NewBinaryLoad/NewXdrLoad) and the even older
- * numeric-magic layouts (1971, 1972, 1975-1977 via DataLoad).  Those
- * readers are ~1700 lines that no test suite exercises, yet they still
- * run on any .RData file handed to load(), which users routinely do with
- * files from the network.
+ * load() opens the file with gzfile(), reads a five-byte magic and, for
+ * RD[ABX][2-9], has loadFromConn2 read the rest through the connection
+ * with the serialization code that unserialize() already fuzzes.
+ * RestoreToEnv() then checks that the result is a named list or a
+ * pairlist and binds its elements; that last step is what only this
+ * target reaches.  Any other magic stops in load()'s R code: R trunk
+ * r91114 made the formats before version 2 defunct and removed their
+ * readers (src/main/saveload.c) along with .Internal(load()).
  *
- * Both slots load into a fresh environment so nothing accumulates across
- * iterations.  The entry point only takes a path, so the input is staged
- * in a per-process scratch file (see common.h).
+ * Each input loads into a fresh environment so nothing accumulates
+ * across iterations.  The entry point only takes a path, so the input is
+ * staged in a per-process scratch file (see common.h).
  */
 
 #include <stdint.h>
@@ -32,7 +31,7 @@
 #include "common.h"
 
 #define FUZZ_MAX_INPUT (1024 * 64)
-#define N_CALLS 2
+#define N_CALLS 1
 
 static char *scratch_path;
 static SEXP calls[N_CALLS];
@@ -47,21 +46,11 @@ int fuzz_target_init(int *argc, char ***argv)
     if (scratch_path == NULL)
         abort();
 
-    /* [0] the public entry point: R-level magic check, then either
-     *     loadFromConn2 (v2/v3) or the legacy .Internal(load) fallback.
-     * [1] the legacy fallback directly, so the fuzzer does not have to
-     *     get past the R-level grepl() on the magic to reach it. */
-    static const char *const sources[N_CALLS] = {
-        "function(path) load(path, envir = new.env())",
-        "function(path) .Internal(load(path, new.env()))",
-    };
-    SEXP path;
+    static const char source[] = "function(path) load(path, envir = new.env())";
+    SEXP path, wrapper;
     Rf_protect(path = Rf_mkString(scratch_path));
-    for (int i = 0; i < N_CALLS; i++) {
-        SEXP wrapper;
-        Rf_protect(wrapper = fuzz_make_wrapper(sources[i]));
-        Rf_protect(calls[i] = Rf_lang2(wrapper, path));
-    }
+    Rf_protect(wrapper = fuzz_make_wrapper(source));
+    Rf_protect(calls[0] = Rf_lang2(wrapper, path));
     fuzz_label_calls(calls, N_CALLS);
     return 0;
 }
@@ -71,9 +60,12 @@ int fuzz_target_run(const uint8_t *data, size_t size)
     if (size < 2 || size > FUZZ_MAX_INPUT)
         return 0;
 
+    /* The first byte chose between load() and .Internal(load()) until
+     * r91114 removed the latter.  It is still skipped, so the stored
+     * corpus and seeds/load keep the file at the same offset. */
     if (!fuzz_write_scratch(scratch_path, data + 1, size - 1))
         return 0;
 
-    fuzz_eval_silent(calls[data[0] % N_CALLS], R_GlobalEnv);
+    fuzz_eval_silent(calls[0], R_GlobalEnv);
     return 0;
 }
