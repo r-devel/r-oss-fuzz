@@ -83,10 +83,10 @@ static const char *const eval_primitives[] = {
     "as.complex", "as.raw", "abs", "sqrt", "floor", "ceiling", "trunc",
     "sum", "prod", "min", "max", "any", "all", "invisible",
     /* Language objects, argument introspection and switch.  Not on.exit:
-     * its code runs during the unwind the budget error starts, and
-     * on.exit(return(1)) redirects that unwind back into the function, so
-     * `h <- function() { on.exit(return(1)); repeat {} }; repeat h()` would
-     * swallow every budget error and never end.  Letting it in needs a
+     * its code runs during the unwind that running out of budget starts,
+     * and on.exit(return(1)) redirects that unwind back into the function,
+     * so `h <- function() { on.exit(return(1)); repeat {} }; repeat h()`
+     * would cancel every such unwind and never end.  Letting it in needs a
      * way to end an input that R code cannot redirect, which is an
      * instrumentation/ change to R_run_onexits, not an allowlist entry. */
     "quote", "substitute", "missing", "nargs", "switch",
@@ -277,25 +277,30 @@ typedef struct {
  * it crashes; it sits far below ClusterFuzz's timeout threshold so that
  * difference stays out of the tracker.
  *
- * The error unwinds to R_tryEvalSilent like any other R error.  Raising it
- * from inside R_ProcessEvents is what R_CheckTimeLimits does, so the
- * interpreter is prepared for a longjmp at this point.  The budget is
- * zero by the time either error is raised, which switches the check off,
- * so nothing on the error path can re-enter it.  No input code runs once
- * the error is raised: there are no handlers or on.exit in the allowlist,
- * and that is a condition of this design (see eval_primitives).
+ * Running out jumps to the top level, which R_tryEvalSilent stops as it
+ * stops an error.  It must not be an error, because errors can be caught:
+ * the compiler folds calls on literals by evaluating them under a handler
+ * for errors and warnings (R_tryCatch in bccompile.c, tryCatch in cmp.R),
+ * so a budget error raised inside a fold was swallowed with the check
+ * already off, and the rest of the compilation ran unbounded (oss-fuzz
+ * 6657353897017344: 339 bytes, 8900 folds, 25 s on the bots).  A jump
+ * signals no condition, so no handler sees it.  Only on.exit code runs
+ * on the way out, and an input can register none; that is a condition of
+ * this design (see eval_primitives).  R_CheckTimeLimits and interrupts
+ * longjmp from this point too, so the interpreter and the compiler, which
+ * polls as well, are prepared for it.  The budget is zero before the
+ * jump, which switches the check off, so nothing on the way out can
+ * re-enter it.
  */
 static void eval_poll_budget(void)
 {
     if (eval_budget <= 0)
         return;
 
-    if (--eval_budget == 0)
-        Rf_error("evaluation budget exhausted");
-
-    if ((double)(clock() - eval_cpu_start) / CLOCKS_PER_SEC > FUZZ_EVAL_CPU_LIMIT) {
+    if (--eval_budget == 0 ||
+        (double)(clock() - eval_cpu_start) / CLOCKS_PER_SEC > FUZZ_EVAL_CPU_LIMIT) {
         eval_budget = 0;
-        Rf_error("evaluation CPU limit exhausted");
+        Rf_jump_to_toplevel();
     }
 }
 
@@ -447,15 +452,14 @@ static int eval_tree_within_budget(SEXP x, unsigned depth, unsigned *nodes)
  *
  * Nearly all R code that runs in a session is byte-compiled: packages at
  * install time, everything else by the JIT after a call or two.  The JIT
- * is not used here (R_ENABLE_JIT=0): it compiles on its own schedule,
- * keeps a cache across inputs, and catches errors inside the compiler,
- * where a budget error would be swallowed and the budget left switched
- * off.  Instead the harness compiles each top-level expression itself
- * and evaluates the result.  Closures the input defines are created with
- * compiled bodies (MAKECLOSURE), top-level loops are compiled too, and
- * anything the compiler declines runs through the AST interpreter, which
- * is what the JIT falls back to as well.  Constant folding evaluates base
- * functions on literals only.
+ * is not used here (R_ENABLE_JIT=0): it compiles on its own schedule and
+ * keeps a cache across inputs, which would make one input's compilation
+ * depend on an earlier one.  Instead the harness compiles each top-level
+ * expression itself and evaluates the result.  Closures the input defines
+ * are created with compiled bodies (MAKECLOSURE), top-level loops are
+ * compiled too, and anything the compiler declines runs through the AST
+ * interpreter, which is what the JIT falls back to as well.  Constant
+ * folding evaluates base functions on literals only.
  *
  * The compiler (compiler:::cmp.R, or bccompile.c where features/0001 is
  * applied; both emit the same code) needs two things from the sandbox.  It
@@ -520,8 +524,8 @@ y <- seq_len(3); names(y) <- c("a", "b", "c"); dim(y) <- 3L; y[[2L]]
  * which on the bots was the 25 s libFuzzer timeout.  A compile the
  * budget cuts off leaves eval_budget at zero; the caller stops the input
  * there rather than running the expression uncompiled.  bccompile.c
- * (features/0001) never polls, so only the parsed-tree limits bound it,
- * which keeps those four expressions to about 15 ms without sanitizers.
+ * (features/0001) is bounded the same way: it polls every 1000 nodes it
+ * visits, and its constant folds run R code, which polls too.
  */
 static SEXP eval_compile(SEXP expr, SEXP env)
 {

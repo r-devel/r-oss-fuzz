@@ -100,9 +100,7 @@ both interpreters are exercised, in roughly the proportion a session has.
 The JIT itself is not used. It compiles on its own schedule (small closures
 on their second call, top-level loops only in the global environment), keeps
 a cache across inputs that would make one input's compilation depend on an
-earlier one, and catches errors raised inside the compiler, which would
-swallow a budget error and leave the budget switched off. Compiling from the
-harness avoids all three.
+earlier one. Compiling from the harness avoids both.
 
 Two compilers can sit behind `compiler::compile()`. Stock R's is written in
 R (`cmp.R`) and takes 1 to 5 ms per expression under ASAN, which is most of
@@ -139,21 +137,26 @@ closures come back with byte-code bodies, a loop with a conditional break
 has no `STARTLOOPCNTXT`, `seq_along` is inlined where `seq_len` is called,
 and every bound below holds on the compiled path.
 
-`cmp.R` is byte-compiled base R and runs under the same
-budget as the code it produces; a compile the budget cuts off ends the input
-with an error, since running the expression uncompiled would evade the
-limit. The budget used to pause for compilation, leaving the parsed-tree
-limits as its only bound, but constant folding re-walks every subtree at
-each level of nesting, so compile time is quadratic in depth: four
-expressions nested 62 calls deep (270 bytes) took over 4 s under ASAN and
-timed out on the bots. Compiling an ordinary input costs a few hundred
-interrupt checks of the 20000. `bccompile.c` never checks for interrupts,
-so the budget does not see it, and the parsed-tree limits are its only
-bound again. They suffice: those four expressions compile in 14 ms in the
-same build, against 597 ms with `cmp.R`. Constant folding
-evaluates base functions on literals only, and a warm-up input at start-up
-loads the compiler's internals before fuzzing begins, so every input sees
-the same R.
+Both compilers run under the same budget as the code they produce; a
+compile the budget cuts off ends the input, since running the expression
+uncompiled would evade the limit. `cmp.R` is byte-compiled base R and polls
+as any R code does; `bccompile.c` polls every 1000 nodes it visits, and
+both evaluate R code to fold constants. The budget used to pause for
+compilation, leaving the parsed-tree limits as its only bound, but constant
+folding re-walks every subtree at each level of nesting, so compile time is
+quadratic in depth: four expressions nested 62 calls deep (270 bytes) took
+over 4 s under ASAN with `cmp.R` and timed out on the bots. Compiling an
+ordinary input costs a few hundred interrupt checks of the 20000, and
+`bccompile.c` compiles those four expressions in 14 ms in the same build,
+against 597 ms with `cmp.R`. Each fold is evaluated under a handler for
+errors and warnings, though, which in both compilers is R's `tryCatch()`,
+several closure calls per fold. 339 bytes (315 parsed nodes) make 8900
+folds, which take 1.8 s to compile in release R and ran past the 25 s
+timeout on the bots (oss-fuzz 6657353897017344). The CPU backstop ends
+that input at one second, because running out of budget is not an error
+the fold's handler could catch (see Limits). Constant folding evaluates
+base functions on literals only, and a warm-up input at start-up loads the
+compiler's internals before fuzzing begins, so every input sees the same R.
 
 ## Limits
 
@@ -162,7 +165,7 @@ the same R.
 | input size | 8 KiB, valid UTF-8, no embedded NUL | harness, before parsing |
 | parsed tree | depth 64, 1024 nodes | post-parse walk (`eval_tree_within_budget`) |
 | vector heap | 8 MiB (`R_VSIZE` and `R_MAX_VSIZE`) | R's allocator; an ordinary R error |
-| compilation | with `cmp.R`, the input's budget and CPU backstop, like execution; with `bccompile.c`, the parsed-tree limits | the same hook; `eval_source` ends the input |
+| compilation | the input's budget and CPU backstop, like execution | the same hook; `eval_source` ends the input |
 | execution | 20000 interrupt checks per input | `R_PolledEvents` hook (`eval_poll_budget`) |
 | execution, backstop | 1 CPU second, checked at the same points | the same hook |
 | recursion | R's `expressions` limit and its C stack check at 48 MiB, on the R thread's 1 GiB stack | R; an ordinary R error |
@@ -172,8 +175,8 @@ The execution budget is counted in work, not time. R calls
 interpreter, at byte-code loop back-edges, and from the long-running C loops
 that poll for interrupts; each call reaches `R_PolledEvents()`, which the
 harness points at a counter. That is the same path `setTimeLimit()` is
-checked on, so the error unwinds exactly as a time limit would, but the
-budget is the same on every machine: an input cut off on a slow bot under
+checked on, so the interpreter is prepared for the input to end there, but
+the budget is the same on every machine: an input cut off on a slow bot under
 ASAN is cut off at the same point in a local reproduction, and libFuzzer's
 coverage signal does not depend on timing. The counter in `eval()` is static
 and carries over between inputs, so the budget is exact to within one check
@@ -205,17 +208,28 @@ With all three, the worst inputs found so far (`repeat !x` over a 4 MB
 vector, `repeat as.character(x)` over 100k doubles) end in under half a
 second under ASAN.
 
-The budget error ends the input only because no input code runs once it
-is raised: the check switches itself off, and nothing in the allowlist can
-intercept the unwind. That is why `on.exit` is not in it. Its expressions
-would run during the unwind with the check off, so `on.exit(repeat {})`
-would run until libFuzzer's timeout (`setTimeLimit()` has exactly this gap
-in plain R), and reloading the check with a grace does not help, because
+Running out of budget, or past the backstop, switches the check off and
+jumps to the top level, where `R_tryEvalSilent` stops it as it stops an
+error. It is not an R error because errors can be caught, and R code that
+runs on the input's behalf catches them: the compilers evaluate each
+constant fold under a handler for errors and warnings. When the budget was
+an error, one raised inside a fold was swallowed with the check already
+off, and the rest of the compilation ran unbounded (the 25 s input under
+Byte-code). A jump signals no condition, so no handler sees it, and
+`tests/eval.c` checks that neither a C `R_tryCatch()` nor an R `tryCatch()`
+stops it.
+
+What a jump does not get past is `on.exit`, and running out of budget ends
+the input only because no input code runs on the way out. That is why
+`on.exit` is not in the allowlist. Its expressions would run during the
+unwind with the check off, so `on.exit(repeat {})` would run until
+libFuzzer's timeout (`setTimeLimit()` has exactly this gap in plain R), and
+reloading the check with a grace does not help, because
 `on.exit(return(1))` redirects the unwind back into the function:
-`h <- function() { on.exit(return(1)); repeat {} }; repeat h()` swallows
-every budget error and never ends. Ending such an input needs a path R
-code cannot redirect, which means a fuzzing-only change to
-`R_run_onexits` under `instrumentation/`, not an allowlist entry.
+`h <- function() { on.exit(return(1)); repeat {} }; repeat h()` cancels
+every unwind and never ends. Ending such an input needs a path R code
+cannot redirect, which means a fuzzing-only change to `R_run_onexits`
+under `instrumentation/`, not an allowlist entry.
 
 The budget cannot see C loops that never poll, which is why `:`, `seq_len`
 and `seq.int` are capped; nothing else in the allowlist builds a long
