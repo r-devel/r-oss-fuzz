@@ -151,6 +151,7 @@ static void check(const char *source, int expect_error, double expected)
 
 typedef struct {
     const char *source;
+    int past_cpu_limit;
     int caught;
 } handler_check_t;
 
@@ -167,25 +168,33 @@ static SEXP check_handler_caught(SEXP cond, void *data)
 }
 
 /* Runs source under the budget and a handler for errors and warnings, as
- * bccompile.c's constant folding evaluates a call on literals. */
+ * bccompile.c's constant folding evaluates a call on literals.  With
+ * past_cpu_limit, the CPU clock starts already past the backstop, so the
+ * first check ends the input with nearly all of the count left, the way
+ * oss-fuzz 6657353897017344 ran out. */
 static void check_handler_source(void *data)
 {
+    handler_check_t *check = data;
     SEXP classes;
     Rf_protect(classes = Rf_allocVector(STRSXP, 2));
     SET_STRING_ELT(classes, 0, Rf_mkChar("error"));
     SET_STRING_ELT(classes, 1, Rf_mkChar("warning"));
+
     eval_cpu_start = clock();
+    if (check->past_cpu_limit)
+        eval_cpu_start -= (clock_t)((FUZZ_EVAL_CPU_LIMIT + 1) * CLOCKS_PER_SEC);
     eval_budget = FUZZ_EVAL_BUDGET;
-    R_tryCatch(check_handler_body, data, classes, check_handler_caught, data,
+
+    R_tryCatch(check_handler_body, check, classes, check_handler_caught, check,
                NULL, NULL);
     Rf_unprotect(1);
 }
 
-/* Running out of budget must end the input even inside a handler that
- * would catch an error; see eval_poll_budget. */
-static void check_budget_past_handlers(const char *source)
+/* Running out of budget, or past the CPU backstop, must end the input even
+ * inside a handler that would catch an error; see eval_poll_budget. */
+static void check_budget_past_handlers(const char *source, int past_cpu_limit)
 {
-    handler_check_t check = { source, 0 };
+    handler_check_t check = { source, past_cpu_limit, 0 };
     assert(!R_ToplevelExec(check_handler_source, &check));
     assert(!check.caught);
     assert(eval_budget == 0);
@@ -382,9 +391,10 @@ static void run_checks(void *unused)
     check("x <- 1; x[100000000] <- 1", 1, 0);
 
     /* Runaway inputs: an infinite loop is stopped by the evaluation budget,
-     * unbounded recursion by R's expression or C stack limit -- all as R
-     * errors, and the next input is unaffected.  Repeated, because the
-     * budget and the stack checks must recover as well as fire. */
+     * with a jump to the top level, and unbounded recursion by R's
+     * expression or C stack limit, with an R error; either way the next
+     * input is unaffected.  Repeated, because the budget and the stack
+     * checks must recover as well as fire. */
     for (int i = 0; i < 3; i++) {
         check("repeat {}", 1, 0);
         check("i <- 0; while (TRUE) i <- i + 1", 1, 0);
@@ -410,8 +420,8 @@ static void run_checks(void *unused)
      * over a list an input can build within the budget: the R thread's
      * stack absorbs it, so these complete rather than overflow.  deparse
      * of such a value is quadratic in the depth; instrumentation/0005
-     * makes it poll, so the budget ends it as an R error instead of a
-     * timeout, while a depth deparse can handle still completes. */
+     * makes it poll, so the budget ends it instead of a timeout, while a
+     * depth deparse can handle still completes. */
     const char *nest =
         "x <- list(); for (i in 1:15000) "
         "x <- list(list(list(list(list(list(list(list(x)))))))); ";
@@ -455,12 +465,16 @@ static void run_checks(void *unused)
     /* Both compilers fold under a handler for errors: bccompile.c through
      * R_tryCatch, cmp.R through tryCatch.  The budget used to raise an
      * error, which a fold swallowed, and the compilation ran on unbounded
-     * (oss-fuzz 6657353897017344). */
+     * (oss-fuzz 6657353897017344).  Whether the count or the CPU backstop
+     * runs out, no handler may stop the input from ending. */
     for (int i = 0; i < 2; i++) {
-        check_budget_past_handlers("repeat {}");
-        check_budget_past_handlers(
-            "tryCatch(repeat {}, error = function(e) 1, warning = function(w) 1)");
-        check("40 + 2", 0, 42);
+        for (int past_cpu_limit = 0; past_cpu_limit < 2; past_cpu_limit++) {
+            check_budget_past_handlers("repeat {}", past_cpu_limit);
+            check_budget_past_handlers(
+                "tryCatch(repeat {}, error = function(e) 1, warning = function(w) 1)",
+                past_cpu_limit);
+            check("40 + 2", 0, 42);
+        }
     }
 
     /* Language objects are inert: substitute() and quote() hand back calls
