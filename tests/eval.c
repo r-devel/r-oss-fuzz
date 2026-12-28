@@ -425,8 +425,8 @@ static void check_closures(void)
         "as.vector(1, 'environment')", "as.vector(sort.int, 'list')",
         "as.list(sort.int)", "as.pairlist(sort.int)", "sort.int[[1]]",
         "unlist(list(sort.int))[[1]][[1]]", "as.vector(sort.int, 'expression')[[1]][[1]]",
-        ".call(.enter, 0L, list(), NULL)", ".guard.strrep('a', 1)", ".list(1)",
-        ".leave", ".enter", "rev.default(1:3)", "format.default(1)",
+        ".external2(.enter, 0L)", ".call(.width, 1, 1)", ".guard.strrep('a', 1)",
+        ".leave", ".enter", ".width", "rev.default(1:3)", "format.default(1)",
         "lapply(1:3, sum)", "sapply(1:3, sum)", "do.call(sum, list(1))",
         "Reduce(sum, 1:3)", "outer(1:2, 1:2)", "match.fun('sum')", "body(sum)",
         "formals(sort.int)", "body(sort.int)", "rank(1:3)", "sample(3)",
@@ -480,15 +480,29 @@ static void check_closures(void)
     check_error("s <- as.character(1:1000); nchar(rep_len(list(s), 5000))", large);
     check("x <- list(1); for (i in 1:10) x <- list(x, x); length(unlist(x))", 0, 1024);
 
+    /* Pairlists and calls are walked a cell at a time, within the same
+     * bound, and what is not data counts as one. */
+    check_error("x <- vector('pairlist', 100000L); for (i in 1:19) x <- list(x, x); typeof(x)", large);
+    check_error("x <- quote(f(1)); x[[100000]] <- 2; for (i in 1:19) x <- list(x, x); typeof(x)", large);
+    check("typeof(as.pairlist(list(1, 2))) == 'pairlist'", 0, 1);
+    check("length(as.vector(vector('pairlist', 100000L), 'list'))", 0, 100000);
+    check("typeof(sum) == 'builtin'", 0, 1);
+
+    /* An empty argument is the closure's to default, or to refuse. */
+    check("nrow(matrix(1:6, , 3L))", 0, 2);
+    check("length(character())", 0, 0);
+    check("substr('abc', , 2)", 1, 0);
+
     /* Every argument the caller supplies is forced, used or not. */
     check("ifelse(TRUE, 1, 2)", 0, 1);
     check("ifelse(TRUE, 1, missing_name)", 1, 0);
     check("prettyNum(1234567, big.mark = ',') == '1,234,567'", 0, 1);
     check("format(1234567, big.mark = ',', big.interval = 2L) == '1,23,45,67'", 0, 1);
-    check("prettyNum(1234567, big.mark = ',', big.interval = '1}(a|aa)*b|x{1')", 1, 0);
-    check("format(1234567, big.mark = ',', big.interval = 1e6)", 1, 0);
-    check("formatC(1.5, small.mark = ' ', small.interval = '1}|x{1')", 1, 0);
-    check("prettyNum(list('a'), big.mark = ',', width = 30000000)", 1, 0);
+    check_error("prettyNum(1234567, big.mark = ',', big.interval = '1}(a|aa)*b|x{1')", wide);
+    check_error("format(1234567, big.mark = ',', big.interval = 1e6)", wide);
+    check_error("formatC(1.5, small.mark = ' ', small.interval = '1}|x{1')", wide);
+    check_error("prettyNum(list('a'), big.mark = ',', width = 30000000)", wide);
+    check_error("prettyNum(123, width = 8L)", wide);
     check("length(unique(as.list(1:1000)))", 0, 1000);
     check("unique(as.list(1:1001))", 1, 0);
     check("unique(list(sum, max))", 1, 0);

@@ -88,9 +88,9 @@ the rest of the program.
 They are base's own closures, with their own argument matching and
 defaults, running in the base namespace as they do in a session. The input
 gets none of them. Each name is bound to a shim,
-`function(...) .call(.leave, .call(.enter, flags, .list(...)), NAME(...))`,
+`function(...) .call(.leave, .external2(.enter, flags), NAME(...))`,
 in the frame the five wrappers are in. The shim's enclosure holds the base
-closures under their names, `.Call`, `list` and the harness's entry
+closures under their names, `.Call`, `.External2` and the harness's entry
 points under names the input has no binding for, and nothing else; above it
 is `emptyenv()`. A shim's body is names only, so one that was somehow taken
 apart would give away nothing that can be called. The shim is what keeps
@@ -132,14 +132,15 @@ in the order, per element), `pmatch` and `charmatch` (every string against
 every other), `chartr` (a range expands to millions of table entries).
 
 Five kinds of call to what is bound have the same problem, and the shim
-refuses them on entry. It passes the arguments to the harness to look at,
-which forces every argument the caller supplied before the closure runs.
+refuses them on entry. The harness looks at the arguments in the shim's
+`...`: an empty one stays empty for the closure to default
+(`matrix(x, , 3)`), and every other one is forced before the closure runs.
 Base would leave one it does not use unevaluated, the branch `ifelse()`
 does not take for instance, so a call can fail here that succeeds in R.
 
 | Refused | Why | Limit |
 |---------|-----|-------|
-| arguments with more than 4,000,000 strings and list elements between them, counting a shared element once for every path to it | `x <- list(x, x)`, forty times, is forty small lists and 2^40 paths, and everything that walks a list walks the paths; lists that share nothing cannot hold this many elements in the heap | `FUZZ_EVAL_MAX_STRING_WORK` |
+| arguments with more than 4,000,000 strings, list elements and pairlist cells between them, counting a shared element once for every path to it | `x <- list(x, x)`, forty times, is forty small lists and 2^40 paths, and everything that walks a list walks the paths; lists that share nothing cannot hold this many elements in the heap | `FUZZ_EVAL_MAX_STRING_WORK` |
 | the longest string in the arguments times the most strings an argument can become above 4,000,000 | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `nchar()` of one over the other is 10^12 bytes. A list counts for its elements' elements, and one for an element that has none | the same |
 | `strrep(x, times)`, and `width` (and `formatC`'s `digits`) in `format`, `formatC` and `encodeString`, when the bytes written for each string times the same count of strings exceed the same number | they make strings no argument holds, in buffers the heap limit does not count: `strrep("a", 2e9)` took 17 s and 2 GB, `encodeString("a", width = 2e9)` 10 s | the same |
 | `big.interval` or `small.interval` in `format`, `formatC` and `prettyNum` that is not a number from 1 to 100, and arguments `prettyNum` would pass on | `prettyNum` pastes the intervals into a regular expression, and passes `...` to `format()` behind the shim | |

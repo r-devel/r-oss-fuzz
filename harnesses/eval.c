@@ -405,9 +405,10 @@ static SEXP eval_run_init(const char *source, SEXP env)
  * argument.
  *
  * The input gets none of these closures itself.  Each name is bound to a
- * shim, `function(...) .call(.leave, .call(.enter, NULL), NAME(...))`,
- * whose enclosure holds the base closures under their names, .Call and
- * the two entry points under names the input cannot spell into it, and
+ * shim, `function(...) .call(.leave, .external2(.enter, 0L), NAME(...))`,
+ * whose enclosure holds the base closures under their names, .Call,
+ * .External2 and the entry points under names the input cannot spell
+ * into it, and
  * nothing else, with the empty environment above it.  Like the wrappers
  * above, a shim's body is names only, so one that got taken apart would
  * give away nothing that can be called.  The base closure runs as it does
@@ -453,16 +454,19 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     entries).  The nmath and character targets cover these.
  *
  * What is here still has ways to run for longer than the size of its
- * arguments suggests, none of which polls, so the shim refuses them.  It
- * passes eval_closure_enter the arguments, which forces every one the
- * caller supplied before the closure runs; base would leave one it does
- * not use unevaluated (the branch ifelse() does not take), so a call can
+ * arguments suggests, none of which polls, so the shim refuses them.
+ * eval_closure_enter is an .External2 routine, which gets the shim's
+ * frame, and looks at the arguments in its `...`: an empty one stays
+ * empty for the closure to default (matrix(x, , 3)), and every other one
+ * is forced before the closure runs.  Base would leave one it does not
+ * use unevaluated (the branch ifelse() does not take), so a call can
  * fail here that succeeds in R.
  *
  *   - Shared lists.  x <- list(x, x), forty times, is forty small lists
  *     and 2^40 paths, and everything that walks a list walks the paths.
  *     Measuring the arguments stops after FUZZ_EVAL_MAX_STRING_WORK
- *     elements, more than lists that share nothing can hold in the heap.
+ *     strings, list elements and pairlist cells, more than arguments
+ *     that share nothing can hold in the heap.
  *   - Strings.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
  *     500000-element vector both fit in the heap: nchar() of the one
@@ -615,47 +619,88 @@ typedef struct {
     int longest;    /* bytes in the longest string among them */
 } eval_measure_t;
 
-/* The most strings x can become: its elements, with those of a list's
- * elements in place of the list's, and one for an element with none. */
-static double eval_closure_measure(SEXP x, eval_measure_t *measure)
+static void eval_closure_walk(eval_measure_t *measure, double elements)
 {
-    int list = TYPEOF(x) == VECSXP || TYPEOF(x) == EXPRSXP;
-    if (!list && TYPEOF(x) != STRSXP)
-        return (double)Rf_xlength(x);
-
-    measure->walked += (double)XLENGTH(x);
+    measure->walked += elements;
     if (measure->walked > FUZZ_EVAL_MAX_STRING_WORK)
         Rf_error("arguments too large for the eval target");
+}
 
-    if (!list) {
+/* The most strings x can become: its elements, with those of a list's
+ * elements in place of the list's, and one for an element with none.
+ * Nothing here takes the length of what it has not been charged for: a
+ * pairlist's is a walk, and an environment's a count of its bindings. */
+static double eval_closure_measure(SEXP x, eval_measure_t *measure)
+{
+    double count = 0, elements;
+
+    switch (TYPEOF(x)) {
+    case NILSXP:
+        return 0;
+
+    case LGLSXP: case INTSXP: case REALSXP: case CPLXSXP: case RAWSXP:
+        return (double)XLENGTH(x);
+
+    case STRSXP:
+        eval_closure_walk(measure, (double)XLENGTH(x));
         for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
             if (LENGTH(STRING_ELT(x, i)) > measure->longest)
                 measure->longest = LENGTH(STRING_ELT(x, i));
         }
         return (double)XLENGTH(x);
-    }
 
-    double count = 0;
-    for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
-        double elements = eval_closure_measure(VECTOR_ELT(x, i), measure);
-        count += elements > 1 ? elements : 1;
+    case VECSXP: case EXPRSXP:
+        eval_closure_walk(measure, (double)XLENGTH(x));
+        for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
+            elements = eval_closure_measure(VECTOR_ELT(x, i), measure);
+            count += elements > 1 ? elements : 1;
+        }
+        return count;
+
+    case LISTSXP: case LANGSXP:
+        while (TYPEOF(x) == LISTSXP || TYPEOF(x) == LANGSXP) {
+            eval_closure_walk(measure, 1);
+            elements = eval_closure_measure(CAR(x), measure);
+            count += elements > 1 ? elements : 1;
+            x = CDR(x);
+        }
+        return count;
+
+    default:
+        return 1;
     }
-    return count;
 }
 
-/* .Call entry points of the shims.  eval_closure_enter runs before the
- * base closure is called, and before its guard, with the closure's flags
- * and the list of its arguments; it returns the most strings one of them
- * can become.  eval_closure_width takes that and what the guard returned. */
-static SEXP eval_closure_enter(SEXP flags, SEXP arguments)
+/* Entry points of the shims.  eval_closure_enter runs before the base
+ * closure is called, and before its guard, with the closure's flags, and
+ * looks at the arguments in the `...` of the shim's frame; it returns
+ * the most strings one of them can become.  eval_closure_width takes
+ * that and what the guard returned. */
+static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
 {
+    (void)call;
+    (void)op;
+    int flags = INTEGER(CADR(args))[0];
+
     eval_poll_budget();
+
+    /* With no arguments `...` is bound to the missing argument, which
+     * R_getVarEx reports as an error.  Only the first cell of the list
+     * it is otherwise bound to has the type DOTSXP. */
+    SEXP dots = R_NilValue;
+    if (R_DotsLength(frame) > 0)
+        dots = R_getVarEx(R_DotsSymbol, frame, FALSE, R_NilValue);
 
     double count = 0;
     eval_measure_t measure = { 0, 0 };
-    for (R_xlen_t i = 0; i < XLENGTH(arguments); i++) {
-        SEXP argument = VECTOR_ELT(arguments, i);
-        if ((INTEGER(flags)[0] & EVAL_CLOSURE_HASHED) && !eval_closure_hashable(argument))
+    for (; dots != R_NilValue; dots = CDR(dots)) {
+        SEXP argument = CAR(dots);
+        if (argument == R_MissingArg)
+            continue;
+        if (TYPEOF(argument) == PROMSXP)
+            argument = Rf_eval(argument, frame);
+
+        if ((flags & EVAL_CLOSURE_HASHED) && !eval_closure_hashable(argument))
             Rf_error("list argument not hashed in the eval target");
 
         double elements = eval_closure_measure(argument, &measure);
@@ -732,7 +777,7 @@ static void eval_import_closures(SEXP frame)
 {
     size_t n = sizeof(eval_closures) / sizeof(*eval_closures);
     SEXP closures, check_fn, guard_fn, native, pointer;
-    SEXP call_name = Rf_install(".call"), list_name = Rf_install(".list");
+    SEXP call_name = Rf_install(".call"), external_name = Rf_install(".external2");
     SEXP enter_name = Rf_install(".enter"), leave_name = Rf_install(".leave");
     SEXP width_name = Rf_install(".width");
     Rf_protect(closures = R_NewEnv(R_EmptyEnv, TRUE, 197));
@@ -741,7 +786,7 @@ static void eval_import_closures(SEXP frame)
 
     native = Rf_install("native symbol");
     Rf_defineVar(call_name, eval_primitive(".Call"), closures);
-    Rf_defineVar(list_name, eval_primitive("list"), closures);
+    Rf_defineVar(external_name, eval_primitive(".External2"), closures);
     Rf_protect(pointer = R_MakeExternalPtrFn((DL_FUNC)(void (*)(void))eval_closure_enter,
                                              native,
                                              R_NilValue));
@@ -771,16 +816,15 @@ static void eval_import_closures(SEXP frame)
         Rf_defineVar(name, fn, closures);
 
         /* .call(.leave, ENTERED, NAME(...)), where ENTERED is
-         * .call(.enter, FLAGS, .list(...)), or with a guard
-         * .call(.width, .call(.enter, FLAGS, .list(...)), .guard.NAME(...)):
+         * .external2(.enter, FLAGS), or with a guard
+         * .call(.width, .external2(.enter, FLAGS), .guard.NAME(...)):
          * arguments are evaluated in order, so the guard runs on
          * arguments that have been measured. */
-        SEXP formals, flags, arguments, entered, called, body, shim;
+        SEXP formals, flags, entered, called, body, shim;
         Rf_protect(formals = Rf_cons(R_MissingArg, R_NilValue));
         SET_TAG(formals, R_DotsSymbol);
         Rf_protect(flags = Rf_ScalarInteger(entry->flags));
-        Rf_protect(arguments = Rf_lang2(list_name, R_DotsSymbol));
-        Rf_protect(entered = Rf_lang4(call_name, enter_name, flags, arguments));
+        Rf_protect(entered = Rf_lang3(external_name, enter_name, flags));
 
         if (entry->guard != NULL) {
             char guard_name[64];
@@ -803,7 +847,7 @@ static void eval_import_closures(SEXP frame)
         Rf_protect(body = Rf_lang4(call_name, leave_name, entered, called));
         Rf_protect(shim = R_mkClosure(formals, body, closures));
         Rf_defineVar(name, shim, frame);
-        Rf_unprotect(9);
+        Rf_unprotect(8);
     }
 
     R_LockEnvironment(closures, TRUE);
