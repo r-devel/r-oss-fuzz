@@ -687,6 +687,7 @@ static void check_closures(void)
         "rev.default(1:3)", "toString.default(1)",
         "paste('a')", "paste0('a')", "sprintf('%d', 1L)", "format(1)", "formatC(1)",
         "prettyNum(1)", "encodeString('a')", "strrep('a', 2L)",
+        "pmin(1, 2)", "pmax(1, 2)", "pmin.int(1, 2)", "pmax.int(1, 2)",
         "lapply(1:3, sum)", "sapply(1:3, sum)", "do.call(sum, list(1))",
         "Reduce(sum, 1:3)", "outer(1:2, 1:2)", "match.fun('sum')", "body(sum)",
         "formals(sort.int)", "body(sort.int)", "rank(1:3)", "sample(3)",
@@ -717,10 +718,9 @@ static void check_closures(void)
 
     /* Each element takes a string from every argument. */
 #define THIRTY "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
-    check("x <- rep_len(" THIRTY ", 100000L); length(pmin.int(x))", 0, 100000);
-    check_error("x <- rep_len(" THIRTY ", 100000L); "
-                "pmin.int(x, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j')", long_strings);
-    check("pmin.int(c('b', 'a'), 'ab', 'aa')[1] == 'aa'", 0, 1);
+    check("x <- rep_len(" THIRTY ", 100000L); length(toupper(x))", 0, 100000);
+    check_error("x <- rep_len(" THIRTY ", 100000L); startsWith(x, 'a')", long_strings);
+    check("startsWith(c('ab', 'b'), 'a')[1]", 0, 1);
 #undef THIRTY
 
     /* An element of a list is one string when the list is coerced, as

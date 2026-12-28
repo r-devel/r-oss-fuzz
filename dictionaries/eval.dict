@@ -295,10 +295,6 @@
 "xor("
 
 # Base closures: numbers
-"pmin("
-"pmax("
-"pmin.int("
-"pmax.int("
 "atan2("
 "beta("
 "lbeta("

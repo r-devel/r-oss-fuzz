@@ -24,7 +24,8 @@ elementwise maths functions, `sum`/`prod`/`min`/`max`/`any`/`all`, and
 `attributes`, `names`, `dim`, `dimnames`, `class`, `oldClass` and `unclass`
 with the setters for names, dim, dimnames and levels; `UseMethod`; and
 `rep` and `seq_along`. Its parent is `emptyenv()`. The harness checks at
-start-up that every binding in that frame really is a primitive, because
+start-up that every binding it imports into that frame really is a
+primitive (the frame's one other binding is `.packageName`, a string), because
 a base closure bound there would hand the input the base namespace it
 closes over, and everything reachable from there. Base closures are bound
 one frame down, behind shims; see [Base closures](#base-closures).
@@ -69,7 +70,7 @@ attributes back after every input.
 ### Base closures
 
 Most of base R's vector code is not behind a primitive but behind a closure
-that checks its arguments and calls `.Internal`. Since 2026-12 about 120 of
+that checks its arguments and calls `.Internal`. Since 2026-12 about 115 of
 those are bound as well, listed in `eval_closures`: sorting and searching
 (`sort.int`, `order`, `rev`, `which`, `tabulate`, `findInterval`, `diff`),
 hashing and sets (`match`, `%in%`, `unique`, `duplicated`, `union`,
@@ -78,8 +79,8 @@ hashing and sets (`match`, `%in%`, `unique`, `duplicated`, `union`,
 bits (`intToBits`, `packBits`, `bitwAnd`), construction and
 coercion (`vector`, `rep_len`, `as.vector`, `unlist`, `identical`), matrices
 and arrays (`matrix`, `array`, `t`, `aperm`, `cbind`, `rbind`, `rowSums`,
-`diag`, `arrayInd`), and a few numeric ones (`pmin`, `pmax`, `choose`,
-`beta`, `factorial`, `polyroot`, `pretty`). Some of that C code a
+`diag`, `arrayInd`), and a few numeric ones (`choose`, `beta`,
+`factorial`, `polyroot`, `pretty`). Some of that C code a
 dedicated target already reaches, with one argument shape each (`sort`,
 `character`, `encoding`, `coerce`); some no other target calls at all
 (`polyroot`, the matrix and array code, `tabulate`, `findInterval`). Here
@@ -145,7 +146,11 @@ were tried, and review kept finding another product they missed
 (separators, numbers that become strings, widths inside a `sprintf`
 format, marks); each of these functions needs a model of its own cost,
 which is a change of its own. The `format` and `sprintf` targets reach two
-of them with one argument shape each.
+of them with one argument shape each. `pmin`, `pmax` and their `.int`
+forms are out for a like reason: they are the one family here that
+recycles every one of hundreds of operands over the longest, and compares
+them as strings if one is a string. 200,000 empty strings against 400
+integers ran for 25 s.
 
 Three kinds of call to what is bound have the same problem, and the shim
 refuses them on entry. The harness looks at the arguments in the shim's
@@ -157,7 +162,7 @@ does not take for instance, so a call can fail here that succeeds in R.
 | Refused | Why | Limit |
 |---------|-----|-------|
 | arguments that come to more than 4,000,000 written out in full: every element, string byte, pairlist cell and attribute with its name, the name of a symbol and the formals and body of a function, a shared part once for every path to it, and one for every object; an environment is one object and is not looked into | `x <- list(x, x)`, forty times, is forty small lists and 2^40 paths, and `unlist()`, `identical()` and every coercion walk the paths; a character vector can hold one 4 MB string a hundred thousand times; an attribute can hold either. The limit is for all the arguments of a call together. Without sharing, the heap holds that much only as bytes, so what is refused is raw vectors or strings of more than 4 MB between them: `identical(raw(2e6), raw(2e6))` is 4,000,002. A number counts one, where deparsing it writes up to twenty bytes: the limit is for the order of magnitude | `FUZZ_EVAL_MAX_STRING_WORK` |
-| the longest argument times the number of arguments times the widest string above 4,000,000, where an element of a list is as wide as all of it written out | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `substring()` of the one at each of the other's positions is 10^12 bytes. For each element a function reads at most one string from every argument: `pmin()` compares one from each of hundreds. Coercing a list deparses each element into one string | the same |
+| the longest argument times the number of arguments times the widest string above 4,000,000, where an element of a list is as wide as all of it written out | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `substring()` of the one at each of the other's positions is 10^12 bytes. For each element a function reads at most one string from every argument: `substr<-` takes one from `x` and one from `value`. Coercing a list deparses each element into one string | the same |
 | a list longer than 1000, or with an element that is not an atomic vector or `NULL`, in `match`, `%in%`, `unique`, `duplicated`, `anyDuplicated` and the set functions | R hashes a list element that is not a vector by type and length alone, so distinct closures, calls or nested lists form one collision chain: `unique()` of 50,000 closures is 10^9 comparisons | `FUZZ_EVAL_MAX_HASHED_LIST` |
 
 The slowest single calls found by hand (timing one input at a time against
@@ -531,7 +536,7 @@ before:
    `Tailcall` and `forceAndCall` (they evaluate or call what they are
    given), `@<-` (slots are attributes, `class` among them), and the tier 1
    exclusions `class<-`, `oldClass<-` and `on.exit`.
-3. **Base closures over `.Internal`** (done, 2026-12): about 120 of them,
+3. **Base closures over `.Internal`** (done, 2026-12): about 115 of them,
    each behind a shim whose enclosure is a private environment, so the
    namespace is never reachable; see [Base closures](#base-closures) for
    the list, the shim and what is left out. `intToUtf8(-1L)` is in this

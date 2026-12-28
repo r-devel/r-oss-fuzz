@@ -501,6 +501,10 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     of equal strings, so the heap does not bound it either: one
  *     paste() call ran for 8 s.  Each would need a model of its own
  *     cost; the format and sprintf targets cover two of them.
+ *   - pmin, pmax and their .int forms, the one family here that recycles
+ *     every one of hundreds of operands over the longest, and compares
+ *     them as strings if one is a string: 200000 empty strings against
+ *     400 integers ran for 25 s.
  *   - Work that is not bounded by the size of the arguments and does not
  *     poll: the Bessel functions and psigamma (linear in the order, for
  *     every element), pmatch and charmatch (every string against every
@@ -536,8 +540,8 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     500000-element vector both fit in the heap: substring() of the
  *     one at each of the other's positions is 10^12 bytes.  For each
  *     element of the longest argument a function reads at most one
- *     string from each argument (pmin() compares one from each of
- *     hundreds), so the longest argument times the number of arguments
+ *     string from each argument (`substr<-` takes one from x and one
+ *     from value), so the longest argument times the number of arguments
  *     times the widest string must be within the same limit, where an
  *     element of a list is as wide as all of it written out, since
  *     coercing the list deparses that element into one string.
@@ -616,8 +620,6 @@ static const eval_closure_t eval_closures[] = {
     { "ifelse", NULL, 0 }, { "isTRUE", NULL, 0 }, { "isFALSE", NULL, 0 },
     { "xor", NULL, 0 },
     /* Numbers. */
-    { "pmin", NULL, 0 }, { "pmax", NULL, 0 },
-    { "pmin.int", NULL, 0 }, { "pmax.int", NULL, 0 },
     { "atan2", NULL, 0 }, { "beta", NULL, 0 }, { "lbeta", NULL, 0 },
     { "choose", NULL, 0 }, { "lchoose", NULL, 0 },
     { "factorial", NULL, 0 }, { "lfactorial", NULL, 0 },
