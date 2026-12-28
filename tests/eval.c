@@ -775,6 +775,8 @@ static void check_closures(void)
                 "typeof(x)", large);
     check("y <- list(); attributes(y) <- list(a = 1, b = 'x'); typeof(y) == 'list'", 0, 1);
     check_error("rawToChar(raw(4000001))", large);
+    check_error("identical(raw(2000000), raw(2000000))", large);
+    check("identical(raw(1000000), raw(1000000))", 0, 1);
     check_error("x <- list(1); for (i in 1:40) x <- list(x, x); typeof(x)", large);
     check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); unlist(x)", large);
     check_error("s <- as.character(1:1000); nchar(rep_len(list(s), 5000))", large);

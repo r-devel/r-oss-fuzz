@@ -525,10 +525,12 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     of a symbol and the formals and body of a closure, a shared part once
  *     for each path to it.  Every object costs one before anything in it
  *     is looked at, so no path is walked for free, and the measuring
- *     stops with an error at FUZZ_EVAL_MAX_STRING_WORK, which without
- *     sharing only a raw vector longer than that reaches.  A number
- *     counts one where deparsing it writes up to twenty bytes: the limit
- *     is for the order of magnitude, not the byte.
+ *     stops with an error at FUZZ_EVAL_MAX_STRING_WORK for all the
+ *     arguments of a call together.  Without sharing, the heap holds
+ *     that much only as bytes: raw vectors or strings of more than 4 MB
+ *     between them, identical(raw(2e6), raw(2e6)).  A number counts one
+ *     where deparsing it writes up to twenty bytes: the limit is for the
+ *     order of magnitude, not the byte.
  *   - Recycling.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
  *     500000-element vector both fit in the heap: substring() of the
