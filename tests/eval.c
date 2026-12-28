@@ -390,6 +390,17 @@ static void run_checks(void *unused)
     check("x <- 1; x[2000000] <- 1", 1, 0);
     check("x <- 1; x[100000000] <- 1", 1, 0);
 
+    /* The node limit: assigning far past the end of a call allocates a
+     * cons cell per position, which the vector heap does not count
+     * (oss-fuzz 5006192374775808 took 2 GB that way).  It ends as an R
+     * error, repeatedly, and a call of ordinary length still grows. */
+    for (int i = 0; i < 3; i++) {
+        check("x <- quote(f(y)); x[[1010213424]] <- 3L", 1, 0);
+        check("x <- quote(f(y)); repeat x[[1010213424]] = 3L", 1, 0);
+        check("x <- as.call(list(quote(f), 1)); x[[5000000]] <- 3L", 1, 0);
+        check("x <- quote(f(y)); x[[100000]] <- 3L; length(x)", 0, 100000);
+    }
+
     /* Runaway inputs: an infinite loop is stopped by the evaluation budget,
      * with a jump to the top level, and unbounded recursion by R's
      * expression or C stack limit, with an R error; either way the next
