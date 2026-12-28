@@ -368,8 +368,15 @@ Every function the input can call is a base primitive, so the restricted
 environment is not needed to reproduce a crash: run the testcase with
 
 ```sh
-R_VSIZE=8Mb R_MAX_VSIZE=8Mb Rscript --vanilla testcase.R
+R_VSIZE=8Mb R_MAX_VSIZE=8Mb R_DEFAULT_PACKAGES=NULL Rscript --vanilla \
+    -e 'stopifnot(mem.maxNSize(500000) == 500000)' -e 'source("testcase.R")'
 ```
+
+The node limit has no environment variable, and R refuses one below what
+the session already uses, which is why the command starts without the
+default packages and checks that the limit took. Without it a testcase
+that builds a long call or pairlist allocates gigabytes where the harness
+gets an R error.
 
 If it crashes plain R, that is the report. If the crash is inside
 `bccompile.c`, it is not an R bug but one in the carried `features/0001`,

@@ -505,8 +505,12 @@ static void run_checks(void *unused)
     /* The node limit: assigning far past the end of a call allocates a
      * cons cell per position, which the vector heap does not count
      * (oss-fuzz 5006192374775808 took 2 GB that way).  It ends as an R
-     * error, repeatedly, and a call of ordinary length still grows. */
+     * error, repeatedly, and a call of ordinary length still grows.  The
+     * first check is the one that fails, for the price of a few MB, if
+     * the limit is gone or raised; the ones after it would take the
+     * machine's memory first. */
     for (int i = 0; i < 3; i++) {
+        check("x <- quote(f(y)); x[[500001]] <- 3L", 1, 0);
         check("x <- quote(f(y)); x[[1010213424]] <- 3L", 1, 0);
         check("x <- quote(f(y)); repeat x[[1010213424]] = 3L", 1, 0);
         check("x <- as.call(list(quote(f), 1)); x[[5000000]] <- 3L", 1, 0);
