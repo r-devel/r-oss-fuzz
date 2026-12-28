@@ -467,10 +467,14 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     coercion) walks the paths; a character vector can hold one 4 MB
  *     string a hundred thousand times; an attribute can hold either.  So
  *     the arguments are measured written out in full: every element,
- *     string byte, pairlist cell and attribute, a shared part once for
- *     each path to it.  The measuring stops with an error at
- *     FUZZ_EVAL_MAX_STRING_WORK, which without sharing only a raw vector
- *     longer than that reaches.
+ *     string byte, pairlist cell and attribute, the name of a symbol and
+ *     the formals and body of a closure, a shared part once for each
+ *     path to it.  Every object costs one before anything in it is
+ *     looked at, so no path is walked for free, and the measuring stops
+ *     with an error at FUZZ_EVAL_MAX_STRING_WORK, which without sharing
+ *     only a raw vector longer than that reaches.  A number counts one
+ *     where deparsing it writes up to twenty bytes: the limit is for the
+ *     order of magnitude, not the byte.
  *   - Recycling.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
  *     500000-element vector both fit in the heap: nchar() of the one
@@ -659,11 +663,27 @@ static SEXP eval_closure_measure_attribute(SEXP tag, SEXP value, void *data)
  * pairlist's is a walk, and an environment's a count of its bindings. */
 static double eval_closure_measure(SEXP x, eval_measure_t *measure)
 {
-    double length = 1;
+    double length = 1, elements;
+
+    if (x == R_NilValue)
+        return 0;
+    eval_closure_charge(measure, 1);
 
     switch (TYPEOF(x)) {
-    case NILSXP:
-        return 0;
+    case SYMSXP:
+        length = (double)LENGTH(PRINTNAME(x));
+        eval_closure_charge(measure, length);
+        measure->elements++;
+        if (length > measure->widest)
+            measure->widest = length;
+        return 1;
+
+    case CLOSXP:
+        elements = measure->elements;
+        eval_closure_measure(R_ClosureFormals(x), measure);
+        eval_closure_measure(R_ClosureExpr(x), measure);
+        measure->elements = elements + 1;
+        break;
 
     case LGLSXP: case INTSXP: case REALSXP: case CPLXSXP: case RAWSXP:
         length = (double)XLENGTH(x);
@@ -702,14 +722,13 @@ static double eval_closure_measure(SEXP x, eval_measure_t *measure)
         break;
 
     default:
-        eval_closure_charge(measure, 1);
         measure->elements++;
         break;
     }
 
     /* Names and dimensions are not more strings for the call to make. */
     if (ANY_ATTRIB(x)) {
-        double elements = measure->elements;
+        elements = measure->elements;
         R_mapAttrib(x, eval_closure_measure_attribute, measure);
         measure->elements = elements;
     }

@@ -470,6 +470,15 @@ static void check_closures(void)
     check_error("paste0(list(rep_len('a', 10000L)), character(100000L))", long_strings);
     check("length(paste0(list(rep_len('a', 100L)), character(1000L)))", 0, 1000);
 
+    /* So is a symbol, as long as its name, and a function, as long as
+     * its formals and body. */
+    check_error("x <- call(strrep('a', 1000L))[[1L]]; paste0(list(x), character(100000L))", long_strings);
+    check_error("x <- call(strrep('a', 1000L))[[1L]]; paste0(x, character(100000L))", long_strings);
+    check("paste0(list(quote(abc)), character(3L))[3L] == 'abc'", 0, 1);
+    check_error("f <- function(a = 'bcdefghijklmnopqrstuvwxyz', b = c(1, 2, 3, 4, 5, 6, 7, 8)) a; "
+                "paste0(list(f), character(100000L))", long_strings);
+    check("f <- function(a) a; length(paste0(list(f), character(3L)))", 0, 3);
+
     /* A list element with nothing in it is still a string to pad or to
      * recycle over. */
     check_error("encodeString(list(NULL), width = 2000000000)", wide);
@@ -488,6 +497,12 @@ static void check_closures(void)
                 "a <- 1; attr(a, 'k') <- x; b <- 1; attr(b, 'k') <- x; identical(a, b)", large);
     check("a <- 1; attr(a, 'k') <- list(1, 'x'); b <- 1; attr(b, 'k') <- list(1, 'x'); identical(a, b)", 0, 1);
     check("x <- double(200000); y <- double(200000); identical(list(x, x), list(y, y))", 0, 1);
+
+    /* Every object costs something, so that sharing ones with nothing in
+     * them but attributes is not free. */
+    check_error("x <- list(); for (i in 1:40) { y <- list(); attributes(y) <- list(a = x, b = x); x <- y }; "
+                "typeof(x)", large);
+    check("y <- list(); attributes(y) <- list(a = 1, b = 'x'); typeof(y) == 'list'", 0, 1);
     check_error("rawToChar(raw(4000001))", large);
     check_error("x <- list(1); for (i in 1:40) x <- list(x, x); typeof(x)", large);
     check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); unlist(x)", large);
