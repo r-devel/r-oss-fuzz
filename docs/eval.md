@@ -364,8 +364,9 @@ the first crashes the fuzzer found, and ones plain R also reports as
 
 ## Reproducing a finding
 
-Every function the input can call is a base primitive, so the restricted
-environment is not needed to reproduce a crash: run the testcase with
+Every function the input can call is a base primitive or base's own
+closure under its usual name, so the restricted environment is not needed
+to reproduce a crash: run the testcase with
 
 ```sh
 R_VSIZE=8Mb R_MAX_VSIZE=8Mb R_DEFAULT_PACKAGES=NULL Rscript --vanilla \
