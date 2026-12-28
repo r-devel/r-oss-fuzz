@@ -399,7 +399,7 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *
  * Most of base R's vector code is not behind a primitive but behind a
  * closure that checks its arguments and calls .Internal: sort.int, order,
- * unique, match, paste, format, formatC, substr, matrix, cbind, unlist.
+ * unique, match, substr, nchar, toupper, matrix, cbind, unlist.
  * The string-driven targets reach that C code with one argument shape
  * each; here the input chooses the types, lengths and attributes of every
  * argument.
@@ -407,9 +407,9 @@ static SEXP eval_run_init(const char *source, SEXP env)
  * The input gets none of these closures itself.  Each name is bound to a
  * shim, `function(...) .call(.leave, .external2(.enter, 0L), NAME(...))`,
  * whose enclosure holds the base closures under their names, .Call,
- * .External2 and the entry points under names the input cannot spell
- * into it, and
- * nothing else, with the empty environment above it.  Like the wrappers
+ * .External2 and the two entry points under names the input cannot spell
+ * into it, and nothing else, with the empty environment above it.  Like
+ * the wrappers
  * above, a shim's body is names only, so one that got taken apart would
  * give away nothing that can be called.  The base closure runs as it does
  * in a session, in its own namespace, and what it calls from there is
@@ -447,6 +447,14 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     generator (rank and max.col break ties at random).
  *   - Regular expressions, which the grep target covers and where a
  *     pattern of the input's choosing is a timeout, not a finding.
+ *   - The functions that make strings: paste, paste0, sprintf, format,
+ *     formatC, prettyNum, encodeString, strrep.  What they write follows
+ *     from the values of their arguments (a width, a count, a mark
+ *     between every three digits, a separator between every two of five
+ *     hundred arguments) and not from their size, and R keeps one copy
+ *     of equal strings, so the heap does not bound it either: one
+ *     paste() call ran for 8 s.  Each would need a model of its own
+ *     cost; the format and sprintf targets cover two of them.
  *   - Work that is not bounded by the size of the arguments and does not
  *     poll: the Bessel functions and psigamma (linear in the order, for
  *     every element), pmatch and charmatch (every string against every
@@ -478,28 +486,10 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *   - Recycling.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
  *     500000-element vector both fit in the heap: nchar() of the one
- *     recycled over the other is 10^12 bytes.  For each element of the
- *     longest argument a function reads at most one string from each
- *     argument, and paste() writes its separator between each two, into
- *     results that are not bounded by the heap when they are all the
- *     same string, which R keeps once.  So the longest argument times
- *     the number of arguments times the widest string must be within
- *     the same limit, where an element of a list is as wide as all of
- *     it written out, since coercing the list deparses that element
- *     into one string.
- *   - Widths.  strrep() and the width of format(), formatC() and
- *     encodeString() make strings that no argument holds, in buffers the
- *     heap limit does not count: strrep("a", 2e9) is 2 GB and 17 s.  For
- *     these the shim also calls a guard, a function with the closure's
- *     own formals so that the argument is found however it was passed,
- *     which returns the bytes the call can write for each string; times
- *     the strings the arguments can become (their elements, a list's
- *     flattened), the same limit applies.
- *   - Patterns.  prettyNum(), and format() and formatC() through it,
- *     paste big.interval and small.interval into a regular expression.
- *     Their guards return Inf unless both are numbers from 1 to 100, and
- *     prettyNum()'s if it is given arguments to pass on, which go to
- *     format() behind the shim's back.
+ *     recycled over the other is 10^12 bytes.  So the longest argument
+ *     times the widest string must be within the same limit, where an
+ *     element of a list is as wide as all of it written out, since
+ *     coercing the list deparses that element into one string.
  *   - Lists in the hash-based functions (EVAL_CLOSURE_HASHED).  R hashes
  *     a list element that is not a vector by its type and length alone,
  *     so a list of distinct closures, calls or nested lists is one long
@@ -511,105 +501,76 @@ static SEXP eval_run_init(const char *source, SEXP env)
 #define FUZZ_EVAL_MAX_HASHED_LIST 1000
 #define FUZZ_EVAL_MAX_STRING_WORK 4000000
 
-static const char eval_guard_strrep[] = R"(
-as.double(max(1L, nchar(x, "bytes", allowNA = TRUE), na.rm = TRUE)) *
-    max(0, as.double(times), na.rm = TRUE)
-)";
-
-static const char eval_guard_encode[] = R"(
-max(0, abs(as.double(width)), na.rm = TRUE)
-)";
-
-static const char eval_guard_format[] = R"(
-.intervals(big.interval, small.interval) +
-    max(0, abs(as.double(width)), na.rm = TRUE)
-)";
-
-static const char eval_guard_formatC[] = R"(
-.intervals(big.interval, small.interval) +
-    max(0, abs(as.double(width)), as.double(digits), na.rm = TRUE)
-)";
-
-static const char eval_guard_prettyNum[] = R"(
-.intervals(big.interval, small.interval) + (if (...length()) Inf else 0)
-)";
-
 typedef struct {
     const char *name;   /* bound in eval_wrappers */
     const char *base;   /* the closure in base, when its name differs */
     int flags;
-    const char *guard;  /* body of the guard, if the closure has one */
 } eval_closure_t;
 
 static const eval_closure_t eval_closures[] = {
     /* Sorting, searching and sets. */
-    { "sort.int", NULL, 0, NULL }, { "order", NULL, 0, NULL }, { "sort.list", NULL, 0, NULL },
-    { "rev", "rev.default", 0, NULL }, { "is.unsorted", NULL, 0, NULL },
-    { "which", NULL, 0, NULL }, { "which.min", NULL, 0, NULL }, { "which.max", NULL, 0, NULL },
-    { "tabulate", NULL, 0, NULL }, { "findInterval", NULL, 0, NULL },
-    { "diff", "diff.default", 0, NULL }, { "append", NULL, 0, NULL }, { "replace", NULL, 0, NULL },
+    { "sort.int", NULL, 0 }, { "order", NULL, 0 }, { "sort.list", NULL, 0 },
+    { "rev", "rev.default", 0 }, { "is.unsorted", NULL, 0 },
+    { "which", NULL, 0 }, { "which.min", NULL, 0 }, { "which.max", NULL, 0 },
+    { "tabulate", NULL, 0 }, { "findInterval", NULL, 0 },
+    { "diff", "diff.default", 0 }, { "append", NULL, 0 }, { "replace", NULL, 0 },
     /* range() and xtfrm() are primitives that hand over to these. */
-    { "range.default", NULL, 0, NULL }, { "xtfrm.default", NULL, 0, NULL },
-    { "make.unique", NULL, 0, NULL }, { "make.names", NULL, 0, NULL },
-    { "match", NULL, EVAL_CLOSURE_HASHED, NULL },
-    { "%in%", NULL, EVAL_CLOSURE_HASHED, NULL },
-    { "duplicated", "duplicated.default", EVAL_CLOSURE_HASHED, NULL },
-    { "unique", "unique.default", EVAL_CLOSURE_HASHED, NULL },
-    { "anyDuplicated", "anyDuplicated.default", EVAL_CLOSURE_HASHED, NULL },
-    { "setdiff", NULL, EVAL_CLOSURE_HASHED, NULL },
-    { "union", NULL, EVAL_CLOSURE_HASHED, NULL },
-    { "intersect", NULL, EVAL_CLOSURE_HASHED, NULL },
-    { "is.element", NULL, EVAL_CLOSURE_HASHED, NULL },
-    /* Strings, encodings, bits and number formatting. */
-    { "nchar", NULL, 0, NULL }, { "substr", NULL, 0, NULL }, { "substr<-", NULL, 0, NULL },
-    { "substring", NULL, 0, NULL }, { "substring<-", NULL, 0, NULL }, { "strtoi", NULL, 0, NULL },
-    { "strtrim", NULL, 0, NULL }, { "strrep", NULL, 0, eval_guard_strrep },
-    { "casefold", NULL, 0, NULL },
-    { "toupper", NULL, 0, NULL }, { "tolower", NULL, 0, NULL },
-    { "startsWith", NULL, 0, NULL }, { "endsWith", NULL, 0, NULL },
-    { "intToUtf8", NULL, 0, NULL }, { "utf8ToInt", NULL, 0, NULL },
-    { "rawToChar", NULL, 0, NULL }, { "charToRaw", NULL, 0, NULL },
-    { "rawToBits", NULL, 0, NULL }, { "intToBits", NULL, 0, NULL }, { "packBits", NULL, 0, NULL },
-    { "rawShift", NULL, 0, NULL }, { "bitwAnd", NULL, 0, NULL }, { "bitwOr", NULL, 0, NULL },
-    { "bitwXor", NULL, 0, NULL }, { "bitwNot", NULL, 0, NULL },
-    { "bitwShiftL", NULL, 0, NULL }, { "bitwShiftR", NULL, 0, NULL },
-    { "validUTF8", NULL, 0, NULL }, { "validEnc", NULL, 0, NULL },
-    { "Encoding", NULL, 0, NULL }, { "Encoding<-", NULL, 0, NULL },
-    { "encodeString", NULL, 0, eval_guard_encode },
-    { "paste", NULL, 0, NULL }, { "paste0", NULL, 0, NULL },
-    { "sprintf", NULL, 0, NULL }, { "formatC", NULL, 0, eval_guard_formatC },
-    { "format", "format.default", 0, eval_guard_format }, { "format.info", NULL, 0, NULL },
-    { "prettyNum", NULL, 0, eval_guard_prettyNum },
-    { "toString", "toString.default", 0, NULL },
+    { "range.default", NULL, 0 }, { "xtfrm.default", NULL, 0 },
+    { "make.unique", NULL, 0 }, { "make.names", NULL, 0 },
+    { "match", NULL, EVAL_CLOSURE_HASHED },
+    { "%in%", NULL, EVAL_CLOSURE_HASHED },
+    { "duplicated", "duplicated.default", EVAL_CLOSURE_HASHED },
+    { "unique", "unique.default", EVAL_CLOSURE_HASHED },
+    { "anyDuplicated", "anyDuplicated.default", EVAL_CLOSURE_HASHED },
+    { "setdiff", NULL, EVAL_CLOSURE_HASHED },
+    { "union", NULL, EVAL_CLOSURE_HASHED },
+    { "intersect", NULL, EVAL_CLOSURE_HASHED },
+    { "is.element", NULL, EVAL_CLOSURE_HASHED },
+    /* Strings, encodings and bits. */
+    { "nchar", NULL, 0 }, { "substr", NULL, 0 }, { "substr<-", NULL, 0 },
+    { "substring", NULL, 0 }, { "substring<-", NULL, 0 }, { "strtoi", NULL, 0 },
+    { "strtrim", NULL, 0 },
+    { "casefold", NULL, 0 },
+    { "toupper", NULL, 0 }, { "tolower", NULL, 0 },
+    { "startsWith", NULL, 0 }, { "endsWith", NULL, 0 },
+    { "intToUtf8", NULL, 0 }, { "utf8ToInt", NULL, 0 },
+    { "rawToChar", NULL, 0 }, { "charToRaw", NULL, 0 },
+    { "rawToBits", NULL, 0 }, { "intToBits", NULL, 0 }, { "packBits", NULL, 0 },
+    { "rawShift", NULL, 0 }, { "bitwAnd", NULL, 0 }, { "bitwOr", NULL, 0 },
+    { "bitwXor", NULL, 0 }, { "bitwNot", NULL, 0 },
+    { "bitwShiftL", NULL, 0 }, { "bitwShiftR", NULL, 0 },
+    { "validUTF8", NULL, 0 }, { "validEnc", NULL, 0 },
+    { "Encoding", NULL, 0 }, { "Encoding<-", NULL, 0 },
+    { "format.info", NULL, 0 }, { "toString", "toString.default", 0 },
     /* Vectors, matrices and arrays. */
-    { "vector", NULL, 0, NULL }, { "logical", NULL, 0, NULL }, { "integer", NULL, 0, NULL },
-    { "double", NULL, 0, NULL }, { "numeric", NULL, 0, NULL }, { "complex", NULL, 0, NULL },
-    { "character", NULL, 0, NULL }, { "raw", NULL, 0, NULL },
-    { "rep_len", NULL, 0, NULL }, { "rep.int", NULL, 0, NULL },
-    { "as.vector", NULL, 0, NULL }, { "is.vector", NULL, 0, NULL },
-    { "as.list", "as.list.default", 0, NULL }, { "as.pairlist", NULL, 0, NULL },
-    { "unlist", NULL, 0, NULL }, { "lengths", NULL, 0, NULL }, { "identical", NULL, 0, NULL },
-    { "typeof", NULL, 0, NULL }, { "mode", NULL, 0, NULL }, { "storage.mode", NULL, 0, NULL },
-    { "matrix", NULL, 0, NULL }, { "array", NULL, 0, NULL },
-    { "t", "t.default", 0, NULL }, { "aperm", "aperm.default", 0, NULL },
-    { "cbind", NULL, 0, NULL }, { "rbind", NULL, 0, NULL }, { "drop", NULL, 0, NULL },
-    { "row", NULL, 0, NULL }, { "col", NULL, 0, NULL },
-    { "nrow", NULL, 0, NULL }, { "ncol", NULL, 0, NULL },
-    { "NROW", NULL, 0, NULL }, { "NCOL", NULL, 0, NULL },
-    { "rowSums", NULL, 0, NULL }, { "colSums", NULL, 0, NULL },
-    { "rowMeans", NULL, 0, NULL }, { "colMeans", NULL, 0, NULL },
-    { "diag", NULL, 0, NULL }, { "diag<-", NULL, 0, NULL },
-    { "lower.tri", NULL, 0, NULL }, { "upper.tri", NULL, 0, NULL },
-    { "arrayInd", NULL, 0, NULL }, { "slice.index", NULL, 0, NULL },
-    { "ifelse", NULL, 0, NULL }, { "isTRUE", NULL, 0, NULL }, { "isFALSE", NULL, 0, NULL },
-    { "xor", NULL, 0, NULL },
+    { "vector", NULL, 0 }, { "logical", NULL, 0 }, { "integer", NULL, 0 },
+    { "double", NULL, 0 }, { "numeric", NULL, 0 }, { "complex", NULL, 0 },
+    { "character", NULL, 0 }, { "raw", NULL, 0 },
+    { "rep_len", NULL, 0 }, { "rep.int", NULL, 0 },
+    { "as.vector", NULL, 0 }, { "is.vector", NULL, 0 },
+    { "as.list", "as.list.default", 0 }, { "as.pairlist", NULL, 0 },
+    { "unlist", NULL, 0 }, { "lengths", NULL, 0 }, { "identical", NULL, 0 },
+    { "typeof", NULL, 0 }, { "mode", NULL, 0 }, { "storage.mode", NULL, 0 },
+    { "matrix", NULL, 0 }, { "array", NULL, 0 },
+    { "t", "t.default", 0 }, { "aperm", "aperm.default", 0 },
+    { "cbind", NULL, 0 }, { "rbind", NULL, 0 }, { "drop", NULL, 0 },
+    { "row", NULL, 0 }, { "col", NULL, 0 },
+    { "nrow", NULL, 0 }, { "ncol", NULL, 0 },
+    { "NROW", NULL, 0 }, { "NCOL", NULL, 0 },
+    { "rowSums", NULL, 0 }, { "colSums", NULL, 0 },
+    { "rowMeans", NULL, 0 }, { "colMeans", NULL, 0 },
+    { "diag", NULL, 0 }, { "diag<-", NULL, 0 },
+    { "lower.tri", NULL, 0 }, { "upper.tri", NULL, 0 },
+    { "arrayInd", NULL, 0 }, { "slice.index", NULL, 0 },
+    { "ifelse", NULL, 0 }, { "isTRUE", NULL, 0 }, { "isFALSE", NULL, 0 },
+    { "xor", NULL, 0 },
     /* Numbers. */
-    { "pmin", NULL, 0, NULL }, { "pmax", NULL, 0, NULL },
-    { "pmin.int", NULL, 0, NULL }, { "pmax.int", NULL, 0, NULL },
-    { "atan2", NULL, 0, NULL }, { "beta", NULL, 0, NULL }, { "lbeta", NULL, 0, NULL },
-    { "choose", NULL, 0, NULL }, { "lchoose", NULL, 0, NULL },
-    { "factorial", NULL, 0, NULL }, { "lfactorial", NULL, 0, NULL },
-    { "polyroot", NULL, 0, NULL }, { "pretty", "pretty.default", 0, NULL },
+    { "pmin", NULL, 0 }, { "pmax", NULL, 0 },
+    { "pmin.int", NULL, 0 }, { "pmax.int", NULL, 0 },
+    { "atan2", NULL, 0 }, { "beta", NULL, 0 }, { "lbeta", NULL, 0 },
+    { "choose", NULL, 0 }, { "lchoose", NULL, 0 },
+    { "factorial", NULL, 0 }, { "lfactorial", NULL, 0 },
+    { "polyroot", NULL, 0 }, { "pretty", "pretty.default", 0 },
 };
 
 /* Whether a hash-based closure can take this argument; see Tier 3. */
@@ -629,9 +590,8 @@ static int eval_closure_hashable(SEXP x)
 }
 
 typedef struct {
-    double written;   /* elements, string bytes and cells so far */
-    double elements;  /* strings these can become, lists flattened */
-    double widest;    /* bytes in the widest string an element can become */
+    double written;  /* elements, string bytes and cells so far */
+    double widest;   /* bytes in the widest string an element can become */
 } eval_measure_t;
 
 static void eval_closure_charge(eval_measure_t *measure, double amount)
@@ -644,16 +604,14 @@ static void eval_closure_charge(eval_measure_t *measure, double amount)
 static double eval_closure_measure(SEXP x, eval_measure_t *measure);
 
 /* An element of a list or pairlist: coerced to a string it is all of
- * itself in one, and with nothing in it still one string. */
+ * itself in one. */
 static void eval_closure_measure_element(SEXP x, eval_measure_t *measure)
 {
-    double written = measure->written, elements = measure->elements;
+    double written = measure->written;
     eval_closure_measure(x, measure);
 
     if (measure->written - written > measure->widest)
         measure->widest = measure->written - written;
-    if (measure->elements == elements)
-        measure->elements++;
 }
 
 static SEXP eval_closure_measure_attribute(SEXP tag, SEXP value, void *data)
@@ -668,7 +626,7 @@ static SEXP eval_closure_measure_attribute(SEXP tag, SEXP value, void *data)
  * pairlist's is a walk, and an environment's a count of its bindings. */
 static double eval_closure_measure(SEXP x, eval_measure_t *measure)
 {
-    double length = 1, elements;
+    double length = 1;
 
     if (x == R_NilValue)
         return 0;
@@ -678,28 +636,23 @@ static double eval_closure_measure(SEXP x, eval_measure_t *measure)
     case SYMSXP:
         length = (double)LENGTH(PRINTNAME(x));
         eval_closure_charge(measure, length);
-        measure->elements++;
         if (length > measure->widest)
             measure->widest = length;
         return 1;
 
     case CLOSXP:
-        elements = measure->elements;
         eval_closure_measure(R_ClosureFormals(x), measure);
         eval_closure_measure(R_ClosureExpr(x), measure);
-        measure->elements = elements + 1;
         break;
 
     case LGLSXP: case INTSXP: case REALSXP: case CPLXSXP: case RAWSXP:
         length = (double)XLENGTH(x);
         eval_closure_charge(measure, length);
-        measure->elements += length;
         break;
 
     case STRSXP:
         length = (double)XLENGTH(x);
         eval_closure_charge(measure, length);
-        measure->elements += length;
         for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
             int bytes = LENGTH(STRING_ELT(x, i));
             eval_closure_charge(measure, bytes);
@@ -729,24 +682,17 @@ static double eval_closure_measure(SEXP x, eval_measure_t *measure)
         break;
 
     default:
-        measure->elements++;
         break;
     }
 
-    /* Names and dimensions are not more strings for the call to make. */
-    if (ANY_ATTRIB(x)) {
-        elements = measure->elements;
+    if (ANY_ATTRIB(x))
         R_mapAttrib(x, eval_closure_measure_attribute, measure);
-        measure->elements = elements;
-    }
     return length;
 }
 
 /* Entry points of the shims.  eval_closure_enter runs before the base
- * closure is called, and before its guard, with the closure's flags, and
- * looks at the arguments in the `...` of the shim's frame; it returns
- * the strings they can become.  eval_closure_width takes that and what
- * the guard returned. */
+ * closure is called, with the closure's flags, and looks at the
+ * arguments in the `...` of the shim's frame. */
 static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
 {
     (void)call;
@@ -762,8 +708,8 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
     if (R_DotsLength(frame) > 0)
         dots = R_getVarEx(R_DotsSymbol, frame, FALSE, R_NilValue);
 
-    double longest = 0, arguments = 0;
-    eval_measure_t measure = { 0, 0, 0 };
+    double longest = 0;
+    eval_measure_t measure = { 0, 0 };
     for (; dots != R_NilValue; dots = CDR(dots)) {
         SEXP argument = CAR(dots);
         if (argument == R_MissingArg)
@@ -777,19 +723,9 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
         double length = eval_closure_measure(argument, &measure);
         if (length > longest)
             longest = length;
-        arguments++;
     }
-    if (longest * arguments * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
+    if (longest * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
         Rf_error("strings too long for the eval target");
-
-    return Rf_ScalarReal(measure.elements);
-}
-
-static SEXP eval_closure_width(SEXP elements, SEXP width)
-{
-    double strings = Rf_asReal(elements) > 1 ? Rf_asReal(elements) : 1;
-    if (!(strings * Rf_asReal(width) <= FUZZ_EVAL_MAX_STRING_WORK))
-        Rf_error("result too wide for the eval target");
 
     return R_NilValue;
 }
@@ -828,33 +764,15 @@ function(f) {
 }
 )";
 
-/* A guard: body, with the formals of f, in base's namespace as f is. */
-static const char eval_closure_guard_source[] = R"(
-local({
-    helpers <- new.env(parent = .BaseNamespaceEnv)
-    helpers$.intervals <- function(big, small) {
-        ok <- is.numeric(big) && length(big) == 1L && big >= 1 && big <= 100 &&
-            is.numeric(small) && length(small) == 1L && small >= 1 && small <= 100
-        if (isTRUE(ok)) 0 else Inf
-    }
-    function(f, body) {
-        as.function(c(formals(f), parse(text = body, keep.source = FALSE)[[1L]]),
-                    envir = helpers)
-    }
-})
-)";
-
 /* Bind a shim for each of eval_closures in frame. */
 static void eval_import_closures(SEXP frame)
 {
     size_t n = sizeof(eval_closures) / sizeof(*eval_closures);
-    SEXP closures, check_fn, guard_fn, native, pointer;
+    SEXP closures, check_fn, native, pointer;
     SEXP call_name = Rf_install(".call"), external_name = Rf_install(".external2");
     SEXP enter_name = Rf_install(".enter"), leave_name = Rf_install(".leave");
-    SEXP width_name = Rf_install(".width");
     Rf_protect(closures = R_NewEnv(R_EmptyEnv, TRUE, 197));
     Rf_protect(check_fn = eval_run_init(eval_closure_check_source, R_BaseEnv));
-    Rf_protect(guard_fn = eval_run_init(eval_closure_guard_source, R_BaseEnv));
 
     native = Rf_install("native symbol");
     Rf_defineVar(call_name, eval_primitive(".Call"), closures);
@@ -867,11 +785,7 @@ static void eval_import_closures(SEXP frame)
                                              native,
                                              R_NilValue));
     Rf_defineVar(leave_name, pointer, closures);
-    Rf_protect(pointer = R_MakeExternalPtrFn((DL_FUNC)(void (*)(void))eval_closure_width,
-                                             native,
-                                             R_NilValue));
-    Rf_defineVar(width_name, pointer, closures);
-    Rf_unprotect(3);
+    Rf_unprotect(2);
 
     for (size_t i = 0; i < n; i++) {
         const eval_closure_t *entry = &eval_closures[i];
@@ -887,33 +801,12 @@ static void eval_import_closures(SEXP frame)
         }
         Rf_defineVar(name, fn, closures);
 
-        /* .call(.leave, ENTERED, NAME(...)), where ENTERED is
-         * .external2(.enter, FLAGS), or with a guard
-         * .call(.width, .external2(.enter, FLAGS), .guard.NAME(...)):
-         * arguments are evaluated in order, so the guard runs on
-         * arguments that have been measured. */
+        /* .call(.leave, .external2(.enter, FLAGS), NAME(...)) */
         SEXP formals, flags, entered, called, body, shim;
         Rf_protect(formals = Rf_cons(R_MissingArg, R_NilValue));
         SET_TAG(formals, R_DotsSymbol);
         Rf_protect(flags = Rf_ScalarInteger(entry->flags));
         Rf_protect(entered = Rf_lang3(external_name, enter_name, flags));
-
-        if (entry->guard != NULL) {
-            char guard_name[64];
-            snprintf(guard_name, sizeof(guard_name), ".guard.%s", entry->name);
-            SEXP guard_symbol = Rf_install(guard_name);
-
-            SEXP source, build, guard, width;
-            Rf_protect(source = Rf_mkString(entry->guard));
-            Rf_protect(build = Rf_lang3(guard_fn, fn, source));
-            Rf_protect(guard = Rf_eval(build, R_BaseEnv));
-            Rf_defineVar(guard_symbol, guard, closures);
-
-            Rf_protect(width = Rf_lang2(guard_symbol, R_DotsSymbol));
-            entered = Rf_lang4(call_name, width_name, entered, width);
-            Rf_unprotect(5);
-            Rf_protect(entered);
-        }
 
         Rf_protect(called = Rf_lang2(name, R_DotsSymbol));
         Rf_protect(body = Rf_lang4(call_name, leave_name, entered, called));
@@ -923,7 +816,7 @@ static void eval_import_closures(SEXP frame)
     }
 
     R_LockEnvironment(closures, TRUE);
-    Rf_unprotect(3);
+    Rf_unprotect(2);
 }
 
 static int eval_valid_utf8(const uint8_t *data, size_t size)

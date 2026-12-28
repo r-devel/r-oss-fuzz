@@ -69,14 +69,13 @@ attributes back after every input.
 ### Base closures
 
 Most of base R's vector code is not behind a primitive but behind a closure
-that checks its arguments and calls `.Internal`. Since 2026-12 about 125 of
+that checks its arguments and calls `.Internal`. Since 2026-12 about 120 of
 those are bound as well, listed in `eval_closures`: sorting and searching
 (`sort.int`, `order`, `rev`, `which`, `tabulate`, `findInterval`, `diff`),
 hashing and sets (`match`, `%in%`, `unique`, `duplicated`, `union`,
 `make.unique`), strings and encodings (`nchar`, `substr`, `substring`,
-`strtoi`, `toupper`, `intToUtf8`, `utf8ToInt`, `Encoding`, `encodeString`,
-`paste`), number formatting (`format`, `formatC`, `prettyNum`, `sprintf`,
-`toString`), bits (`intToBits`, `packBits`, `bitwAnd`), construction and
+`strtoi`, `toupper`, `intToUtf8`, `utf8ToInt`, `Encoding`, `toString`),
+bits (`intToBits`, `packBits`, `bitwAnd`), construction and
 coercion (`vector`, `rep_len`, `as.vector`, `unlist`, `identical`), matrices
 and arrays (`matrix`, `array`, `t`, `aperm`, `cbind`, `rbind`, `rowSums`,
 `diag`, `arrayInd`), and a few numeric ones (`pmin`, `pmax`, `choose`,
@@ -102,11 +101,11 @@ the closure's namespace out of reach on every path through it:
 - A generic is never bound. A closure that calls `UseMethod()` would give
   the method the base namespace as `.GenericDefEnv`, and the input can
   define the method. The default method is bound under the generic's name
-  instead (`rev` is `rev.default`, `format` is `format.default`), and the
+  instead (`rev` is `rev.default`, `unique` is `unique.default`), and the
   harness refuses at start-up to bind a closure whose body dispatches.
   Dispatch from inside base's code starts its lookup in base's frames, so
   a function the input names `as.character.default` is never what
-  `paste()` calls.
+  `substring()` calls.
 - Entering charges the budget and checks the CPU backstop, so a loop of
   calls that each sort a heap-sized vector ends one call after the
   backstop instead of when the interpreter next polls.
@@ -131,7 +130,22 @@ bound and which do not poll: the Bessel functions and `psigamma` (linear
 in the order, per element), `pmatch` and `charmatch` (every string against
 every other), `chartr` (a range expands to millions of table entries).
 
-Five kinds of call to what is bound have the same problem, and the shim
+The functions that make strings are left out for the same reason, and
+were in at first: `paste`, `paste0`, `sprintf`, `format`, `formatC`,
+`prettyNum`, `encodeString` and `strrep`. What they write follows from
+the values of their arguments and not from their size: a width, a repeat
+count, a grouping mark between every three digits, a separator between
+every two of five hundred arguments. The heap does not bound it either,
+because R keeps one copy of equal strings: one `paste()` call whose 4,000
+results were the same 500 kB string ran for 8 s, and `strrep("a", 2e9)`
+wrote 2 GB outside the heap in 17 s. Guards on each argument that matters
+were tried, and review kept finding another product they missed
+(separators, numbers that become strings, widths inside a `sprintf`
+format, marks); each of these functions needs a model of its own cost,
+which is a change of its own. The `format` and `sprintf` targets reach two
+of them with one argument shape each.
+
+Three kinds of call to what is bound have the same problem, and the shim
 refuses them on entry. The harness looks at the arguments in the shim's
 `...`: an empty one stays empty for the closure to default
 (`matrix(x, , 3)`), and every other one is forced before the closure runs.
@@ -141,20 +155,14 @@ does not take for instance, so a call can fail here that succeeds in R.
 | Refused | Why | Limit |
 |---------|-----|-------|
 | arguments that come to more than 4,000,000 written out in full: every element, string byte, pairlist cell with its tag and attribute, the name of a symbol and the formals and body of a function, a shared part once for every path to it, and one for every object | `x <- list(x, x)`, forty times, is forty small lists and 2^40 paths, and `unlist()`, `identical()` and every coercion walk the paths; a character vector can hold one 4 MB string a hundred thousand times; an attribute can hold either. Without sharing only a raw vector longer than the limit is refused. A number counts one, where deparsing it writes up to twenty bytes: the limit is for the order of magnitude | `FUZZ_EVAL_MAX_STRING_WORK` |
-| the longest argument times the number of arguments times the widest string above 4,000,000, where an element of a list is as wide as all of it written out | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `nchar()` of one over the other is 10^12 bytes. For each element it reads at most one string from every argument, and `paste()` writes its separator between each two; when the results are all the same string R keeps one copy, so the heap does not stop it (8 s for one call). Coercing a list deparses each element into one string | the same |
-| `strrep(x, times)`, and `width` (and `formatC`'s `digits`) in `format`, `formatC` and `encodeString`, when the bytes written for each string, times the strings the arguments can become with lists flattened, exceed the same number | they make strings no argument holds, in buffers the heap limit does not count: `strrep("a", 2e9)` took 17 s and 2 GB, `encodeString("a", width = 2e9)` 10 s | the same |
-| `big.interval` or `small.interval` in `format`, `formatC` and `prettyNum` that is not a number from 1 to 100, and arguments `prettyNum` would pass on | `prettyNum` pastes the intervals into a regular expression, and passes `...` to `format()` behind the shim | |
+| the longest argument times the widest string above 4,000,000, where an element of a list is as wide as all of it written out | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `nchar()` of one over the other is 10^12 bytes. Coercing a list deparses each element into one string | the same |
 | a list longer than 1000, or with an element that is not an atomic vector or `NULL`, in `match`, `%in%`, `unique`, `duplicated`, `anyDuplicated` and the set functions | R hashes a list element that is not a vector by type and length alone, so distinct closures, calls or nested lists form one collision chain: `unique()` of 50,000 closures is 10^9 comparisons | `FUZZ_EVAL_MAX_HASHED_LIST` |
 
-The width and interval checks are guards: R functions with the closure's
-own formals, so that `width` is found whether it was passed by position,
-by name or by a partial name, that return the bytes the call can write for
-each string. A guard runs after the arguments have been measured.
-With those in place the slowest single calls found by hand
-(timing one input at a time against the instrumented R) are about a second under ASAN: `order()` or `sort.int()` of
-150,000 strings (0.45 s), `match()` on a list of long character vectors
-(0.7 s), `prettyNum()` of 100,000 numbers with a `big.mark` (0.75 s), and
-`diff(x, differences = 99999)`, an R loop the CPU backstop ends at 1.2 s.
+The slowest single calls found by hand (timing one input at a time against
+the instrumented R) are then about a second under ASAN: `order()` or
+`sort.int()` of 150,000 strings (0.45 s), `match()` on a list of long
+character vectors (0.7 s), and `diff(x, differences = 99999)`, an R loop
+the CPU backstop ends at 1.2 s.
 
 There are no bindings for filesystem, network or process access, `.Internal`,
 `.Call` and friends, namespace or package loading, `eval`, environment
@@ -459,7 +467,7 @@ before:
    `Tailcall` and `forceAndCall` (they evaluate or call what they are
    given), `@<-` (slots are attributes, `class` among them), and the tier 1
    exclusions `class<-`, `oldClass<-` and `on.exit`.
-3. **Base closures over `.Internal`** (done, 2026-12): about 125 of them,
+3. **Base closures over `.Internal`** (done, 2026-12): about 120 of them,
    each behind a shim whose enclosure is a private environment, so the
    namespace is never reachable; see [Base closures](#base-closures) for
    the list, the shim and what is left out. `intToUtf8(-1L)` is in this

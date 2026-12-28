@@ -394,18 +394,15 @@ static void check_closures(void)
     check("order(c('b', 'a', 'c'), decreasing = TRUE)[1]", 0, 3);
     check("sum(match(c(2, 9), c(5, 2), nomatch = 0L))", 0, 2);
     check("length(unique(list(1, 'a', 1, NULL)))", 0, 3);
-    check("nchar(paste(1:3, c('a', 'b', 'c'), sep = '-', collapse = '+'))", 0, 11);
-    check("format(3.14159, nsmall = 2L, digits = 3L) == '3.14'", 0, 1);
-    check("formatC(42L, width = 6L, flag = '0') == '000042'", 0, 1);
+    check("nchar(toString(1:3))", 0, 7);
     check("x <- 'abcdef'; substr(x, 2L, 3L) <- 'ZZ'; x == 'aZZdef'", 0, 1);
     check("m <- matrix(1:6, 2L); sum(dim(t(m)) * c(10, 1)) + sum(rowSums(m))", 0, 53);
     check("f <- function(x) rev(x)[1]; f(1:3)", 0, 3);
-    check("sprintf('%5.1f|%s', 2.25, 'a') == '  2.2|a'", 0, 1);
 
     /* A function the input defines under a method's name is not what
      * base's code dispatches to, and one under a closure's name shadows
      * the closure for the input alone. */
-    check("as.character.default <- function(x, ...) 'no'; paste(1) == '1'", 0, 1);
+    check("as.character.default <- function(x, ...) 'no'; substring(12345, 2L, 3L) == '23'", 0, 1);
     check("length.default <- function(x) 99L; sum(lengths(list(1:3, 1)))", 0, 4);
     check("sort.int <- function(x) 7; rev(order(3:1))[1] + sort.int(1)", 0, 8);
     check("xtfrm.default <- function(x) 5; order(c(2, 1))[1]", 0, 2);
@@ -425,88 +422,66 @@ static void check_closures(void)
         "as.vector(1, 'environment')", "as.vector(sort.int, 'list')",
         "as.list(sort.int)", "as.pairlist(sort.int)", "sort.int[[1]]",
         "unlist(list(sort.int))[[1]][[1]]", "as.vector(sort.int, 'expression')[[1]][[1]]",
-        ".external2(.enter, 0L)", ".call(.width, 1, 1)", ".guard.strrep('a', 1)",
-        ".leave", ".enter", ".width", "rev.default(1:3)", "format.default(1)",
+        ".external2(.enter, 0L)", ".call(.leave, NULL, 1)", ".leave", ".enter",
+        "rev.default(1:3)", "toString.default(1)",
+        "paste('a')", "paste0('a')", "sprintf('%d', 1L)", "format(1)", "formatC(1)",
+        "prettyNum(1)", "encodeString('a')", "strrep('a', 2L)",
         "lapply(1:3, sum)", "sapply(1:3, sum)", "do.call(sum, list(1))",
         "Reduce(sum, 1:3)", "outer(1:2, 1:2)", "match.fun('sum')", "body(sum)",
         "formals(sort.int)", "body(sort.int)", "rank(1:3)", "sample(3)",
         "grepl('a', 'a')", "chartr('a', 'b', 'a')", "besselJ(1, 1)",
-        "zapsmall(1, 2L, function(x, ina) 1)", ".intervals(3, 5)",
+        "zapsmall(1, 2L, function(x, ina) 1)",
         "as.symbol('x')", "mean(1:3)", "tryCatch(1)", "Sys.time()",
         "sort.int(1:3, method = 'radix', decreasing = environment())",
     };
     for (size_t i = 0; i < sizeof(blocked) / sizeof(*blocked); i++)
         check(blocked[i], 1, 0);
-    check("is.character(format(sort.int))", 0, 1);
+    check("typeof(sort.int) == 'closure'", 0, 1);
     check("f <- as.vector(list(quote(x)), 'list'); length(f)", 0, 1);
 
-    /* Work the size of the arguments does not bound; each of these ran
-     * for seconds to minutes, and strrep's wrote 2 GB outside the heap. */
-    check("strrep('a', 2000000000)", 1, 0);
-    check("strrep(times = 2000000000, 'a')", 1, 0);
-    check("x <- rep_len('a', 100000); strrep(x, 1000)", 1, 0);
-    check("nchar(strrep('ab', 1000L))", 0, 2000);
-    const char *wide = "result too wide", *long_strings = "strings too long";
-    check_error("encodeString('a', width = 2000000000)", wide);
-    check_error("encodeString('a', 2000000000)", wide);
-    check_error("encodeString('a', width = 4000001)", wide);
-    check("nchar(encodeString('a', width = 2000000))", 0, 2000000);
-    check_error("format('a', width = 2000000000)", wide);
-    check_error("format('a', wid = 2000000000)", wide);
-    check_error("formatC('a', width = -2000000000)", wide);
-    check_error("formatC(rep_len(1, 1000), 4001)", wide);
-    check_error("formatC(rep_len(1, 1000), 5, 4001)", wide);
-    check("nchar(formatC(rep_len(1, 100), width = 4000)[100])", 0, 4000);
-    check("nchar(format('a', width = 1000L))", 0, 1000);
-    check_error("strrep('ab', 2000001)", wide);
-    check("nchar(strrep('ab', 1000000))", 0, 2000000);
-    check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(s)", 0, 200000);
-    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); substring(s, 1:100, 9)", long_strings);
-    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); startsWith(s, character(100))", long_strings);
-    check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(toupper(list(1:100, s)))[2]", 0, 200000);
+    /* A function the input passed in comes back inside a list, still
+     * the input's own. */
+    check("g <- function(v) function() v; l <- rev(list(1, g(42))); l[[1]]()", 0, 42);
+
+    /* Work the size of the arguments does not bound: a long string is
+     * read again for each element it is recycled over. */
+    const char *long_strings = "strings too long", *large = "arguments too large";
+#define LONG_STRING "s <- rawToChar(rep_len(charToRaw('ab'), 200000L)); "
+    check(LONG_STRING "nchar(s)", 0, 200000);
+    check_error(LONG_STRING "substring(s, 1:100, 9)", long_strings);
+    check_error(LONG_STRING "substring(s, 1L, as.list(1:100))", long_strings);
+    check_error(LONG_STRING "startsWith(s, character(100))", long_strings);
+    check(LONG_STRING "nchar(toupper(list(1:100, s)))[2]", 0, 200000);
+    check("sum(nchar(substring('abcdef', 1:3, 3:5)))", 0, 9);
 
     /* An element of a list is one string when the list is coerced, as
-     * long as all of it. */
-    check_error("paste0(list(rep_len('a', 10000L)), character(100000L))", long_strings);
-    check("length(paste0(list(rep_len('a', 100L)), character(1000L)))", 0, 1000);
-
-    /* Each result takes a string from every argument, and from the
-     * separator between each two. */
-    check_error("paste(character(1000L), 'a', 'a', 'a', 'a', sep = strrep('x', 1000L))", long_strings);
-    check("length(paste(character(1000L), 'a', sep = strrep('x', 1000L)))", 0, 1000);
-    check("paste('a', 'b', 'c', sep = '-') == 'a-b-c'", 0, 1);
-
-    /* The names in a call or a function's formals are part of it. */
+     * long as all of it.  So is a symbol, as long as its name, and a
+     * function, as long as its formals and body; the names in a call
+     * or in formals are part of it. */
     char named[2048], name[1001];
     memset(name, 'a', sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
-    snprintf(named, sizeof(named), "f <- function(%s = 1) 1; paste0(list(f), character(100000L))", name);
+    check_error("substring(list(rep_len('a', 10000L)), 1L, 1:100000)", long_strings);
+    check("length(substring(list(rep_len('a', 100L)), 1L, 1:1000))", 0, 1000);
+    snprintf(named, sizeof(named), "x <- quote(%s); substring(list(x), 1L, 1:100000)", name);
     check_error(named, long_strings);
-    snprintf(named, sizeof(named), "x <- quote(g(%s = 1)); paste0(list(x), character(100000L))", name);
+    snprintf(named, sizeof(named), "x <- quote(%s); substring(x, 1L, 1:100000)", name);
     check_error(named, long_strings);
-    check("paste0(list(quote(g(a = 1))), character(3L))[3L] == 'g(a = 1)'", 0, 1);
-
-    /* So is a symbol, as long as its name, and a function, as long as
-     * its formals and body. */
-    check_error("x <- call(strrep('a', 1000L))[[1L]]; paste0(list(x), character(100000L))", long_strings);
-    check_error("x <- call(strrep('a', 1000L))[[1L]]; paste0(x, character(100000L))", long_strings);
-    check("paste0(list(quote(abc)), character(3L))[3L] == 'abc'", 0, 1);
+    snprintf(named, sizeof(named), "f <- function(%s = 1) 1; substring(list(f), 1L, 1:100000)", name);
+    check_error(named, long_strings);
+    snprintf(named, sizeof(named), "x <- quote(g(%s = 1)); substring(list(x), 1L, 1:100000)", name);
+    check_error(named, long_strings);
     check_error("f <- function(a = 'bcdefghijklmnopqrstuvwxyz', b = c(1, 2, 3, 4, 5, 6, 7, 8)) a; "
-                "paste0(list(f), character(100000L))", long_strings);
-    check("f <- function(a) a; length(paste0(list(f), character(3L)))", 0, 3);
-
-    /* A list element with nothing in it is still a string to pad or to
-     * recycle over. */
-    check_error("encodeString(list(NULL), width = 2000000000)", wide);
-    check_error("format(list(NULL, character(0)), width = 2000001)", wide);
-    check_error("paste(vector('list', 10000L), strrep('a', 1000L))", long_strings);
-    check("length(paste(vector('list', 1000L), strrep('a', 1000L)))", 0, 1000);
+                "substring(list(f), 1L, 1:100000)", long_strings);
+    check("substring(list(quote(abc)), 1L, 1:3)[3L] == 'abc'", 0, 1);
+    check("substring(list(quote(g(a = 1))), 1L, 8L) == 'g(a = 1)'", 0, 1);
+    check("f <- function(a) a; length(substring(list(f), 1L, 1:3))", 0, 3);
 
     /* The arguments are measured written out in full.  Forty lists that
      * share their elements are 2^40 paths, a vector can hold one string
      * many times, and identical() compares every path and attribute. */
-    const char *large = "arguments too large";
-    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(rep_len(s, 100))", large);
+    check_error(LONG_STRING "nchar(rep_len(s, 100))", large);
+#undef LONG_STRING
     check_error("x <- double(200000); y <- double(200000); "
                 "for (i in 1:19) { x <- list(x, x); y <- list(y, y) }; identical(x, y)", large);
     check_error("x <- list(1); for (i in 1:40) x <- list(x, x); "
@@ -522,7 +497,6 @@ static void check_closures(void)
     check_error("rawToChar(raw(4000001))", large);
     check_error("x <- list(1); for (i in 1:40) x <- list(x, x); typeof(x)", large);
     check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); unlist(x)", large);
-    check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); encodeString(x, width = 1)", large);
     check_error("s <- as.character(1:1000); nchar(rep_len(list(s), 5000))", large);
     check("x <- list(1); for (i in 1:10) x <- list(x, x); length(unlist(x))", 0, 1024);
 
@@ -542,13 +516,6 @@ static void check_closures(void)
     /* Every argument the caller supplies is forced, used or not. */
     check("ifelse(TRUE, 1, 2)", 0, 1);
     check("ifelse(TRUE, 1, missing_name)", 1, 0);
-    check("prettyNum(1234567, big.mark = ',') == '1,234,567'", 0, 1);
-    check("format(1234567, big.mark = ',', big.interval = 2L) == '1,23,45,67'", 0, 1);
-    check_error("prettyNum(1234567, big.mark = ',', big.interval = '1}(a|aa)*b|x{1')", wide);
-    check_error("format(1234567, big.mark = ',', big.interval = 1e6)", wide);
-    check_error("formatC(1.5, small.mark = ' ', small.interval = '1}|x{1')", wide);
-    check_error("prettyNum(list('a'), big.mark = ',', width = 30000000)", wide);
-    check_error("prettyNum(123, width = 8L)", wide);
     const char *hashed[] = {
         "match(%s, 1)", "match(1, %s)", "%s %%in%% 1", "1 %%in%% %s", "duplicated(%s)",
         "unique(%s)", "anyDuplicated(%s)", "setdiff(%s, 1)", "setdiff(1, %s)",
