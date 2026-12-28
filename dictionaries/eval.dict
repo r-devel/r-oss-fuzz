@@ -1,7 +1,7 @@
 # Tokens for the eval target.  The input can call only the names bound in
-# eval_primitives and eval_wrapper_table (harnesses/eval.c), and the fuzzer
-# does not find a name that neither this file nor seeds/eval spells out:
-# tests/eval.c checks that both name every one of them.
+# eval_primitives, eval_wrapper_table and eval_closures (harnesses/eval.c),
+# and the fuzzer does not find a name that neither this file nor seeds/eval
+# spells out: tests/eval.c checks that both name every one of them.
 
 # Keywords and constants
 "function"

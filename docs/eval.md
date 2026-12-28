@@ -24,9 +24,10 @@ elementwise maths functions, `sum`/`prod`/`min`/`max`/`any`/`all`, and
 `attributes`, `names`, `dim`, `dimnames`, `class`, `oldClass` and `unclass`
 with the setters for names, dim, dimnames and levels; `UseMethod`; and
 `rep` and `seq_along`. Its parent is `emptyenv()`. The harness checks at
-start-up that every imported binding really is a primitive, because
-importing a base closure would also import the base namespace it closes
-over, and everything reachable from there.
+start-up that every binding in that frame really is a primitive, because
+a base closure bound there would hand the input the base namespace it
+closes over, and everything reachable from there. Base closures are bound
+one frame down, behind shims; see [Base closures](#base-closures).
 
 Five names are closures standing in for the primitive, bound in a frame of
 their own below the allowlist with a shared private enclosure that holds
@@ -64,6 +65,92 @@ attribute, and the frame carries a locked `.packageName` binding, which
 What is left is `levels<-`, which can hang a heap-sized attribute on the
 frame that would outlive the input, so the harness puts the frame's
 attributes back after every input.
+
+### Base closures
+
+Most of base R's vector code is not behind a primitive but behind a closure
+that checks its arguments and calls `.Internal`. Since 2026-12 about 125 of
+those are bound as well, listed in `eval_closures`: sorting and searching
+(`sort.int`, `order`, `rev`, `which`, `tabulate`, `findInterval`, `diff`),
+hashing and sets (`match`, `%in%`, `unique`, `duplicated`, `union`,
+`make.unique`), strings and encodings (`nchar`, `substr`, `substring`,
+`strtoi`, `toupper`, `intToUtf8`, `utf8ToInt`, `Encoding`, `encodeString`,
+`paste`), number formatting (`format`, `formatC`, `prettyNum`, `sprintf`,
+`toString`), bits (`intToBits`, `packBits`, `bitwAnd`), construction and
+coercion (`vector`, `rep_len`, `as.vector`, `unlist`, `identical`), matrices
+and arrays (`matrix`, `array`, `t`, `aperm`, `cbind`, `rbind`, `rowSums`,
+`diag`, `arrayInd`), and a few numeric ones (`pmin`, `pmax`, `choose`,
+`beta`, `factorial`, `polyroot`, `pretty`). The string-driven targets reach
+the same C code with one argument shape each; here the input chooses the
+type, length and attributes of every argument, and the result goes on into
+the rest of the program.
+
+They are base's own closures, with their own argument matching and
+defaults, running in the base namespace as they do in a session. The input
+gets none of them. Each name is bound to a shim,
+`function(...) .call(.leave, .call(.enter, flags, .list(...)), NAME(...))`,
+in the frame the five wrappers are in. The shim's enclosure holds the base
+closures under their names, `.Call`, `list` and the harness's two entry
+points under names the input has no binding for, and nothing else; above it
+is `emptyenv()`. A shim's body is names only, so one that was somehow taken
+apart would give away nothing that can be called. The shim is what keeps
+the closure's namespace out of reach on every path through it:
+
+- A base closure that asks for its caller (`parent.frame()`, `match.arg()`)
+  gets the shim's frame, which leads to these closures and then to
+  nothing: not to the input's environment and not to a namespace.
+- A generic is never bound. A closure that calls `UseMethod()` would give
+  the method the base namespace as `.GenericDefEnv`, and the input can
+  define the method. The default method is bound under the generic's name
+  instead (`rev` is `rev.default`, `format` is `format.default`), and the
+  harness refuses at start-up to bind a closure whose body dispatches.
+  Dispatch from inside base's code starts its lookup in base's frames, so
+  a function the input names `as.character.default` is never what
+  `paste()` calls.
+- Entering charges the budget and checks the CPU backstop, so a loop of
+  calls that each sort a heap-sized vector ends one call after the
+  backstop instead of when the interpreter next polls.
+- Leaving refuses a result that is not data (a vector, list, `NULL`, symbol
+  or call). This is not hypothetical: `as.vector(x, "function")` makes a
+  closure of `x` whose enclosure is the global environment, and the first
+  run of the checks below called `system()` through it. A function the
+  input passed in can still come back inside a list, where it is the
+  input's own.
+- Leaving removes a class attribute from the result (`row(m, TRUE)` is a
+  factor), for the reason `attr<-` refuses one.
+
+What is left out, beyond the generics: anything that takes a function or
+the name of one (`lapply`, `outer`, `Reduce`, `do.call`, `tryCatch`, and
+`zapsmall` for its `mFUN` argument), since the function would run with a
+base frame as its caller; anything that evaluates, parses, or touches
+files, connections, the clock or the random number generator (`rank` and
+`max.col` break ties at random); regular expressions, where a pattern of
+the input's choosing is a timeout and not a finding, and which `grep`
+covers; and functions whose work the size of their arguments does not
+bound and which do not poll: the Bessel functions and `psigamma` (linear
+in the order, per element), `pmatch` and `charmatch` (every string against
+every other), `chartr` (a range expands to millions of table entries).
+
+Four kinds of call to what is bound have the same problem, and the shim
+refuses them on entry. It passes the arguments to the harness to look at,
+which forces them before the closure would; these closures all force
+theirs at once.
+
+| Refused | Why | Limit |
+|---------|-----|-------|
+| the longest string in the arguments times the longest argument above 4,000,000 | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `nchar()` of one over the other is 10^12 bytes | `FUZZ_EVAL_MAX_STRING_WORK` |
+| `strrep(x, times)`, and `width` (and `formatC`'s `digits`) in `format`, `formatC` and `encodeString`, when the bytes written exceed the same number | they make strings no argument holds, in buffers the heap limit does not count: `strrep("a", 2e9)` took 17 s and 2 GB, `encodeString("a", width = 2e9)` 10 s | the same |
+| `big.interval` or `small.interval` in `format`, `formatC` and `prettyNum` that is not a number from 1 to 100, and arguments `prettyNum` would pass on | `prettyNum` pastes the intervals into a regular expression, and passes `...` to `format()` behind the shim | |
+| a list longer than 1000, or with an element that is not an atomic vector or `NULL`, in `match`, `%in%`, `unique`, `duplicated`, `anyDuplicated` and the set functions | R hashes a list element that is not a vector by type and length alone, so distinct closures, calls or nested lists form one collision chain: `unique()` of 50,000 closures is 10^9 comparisons | `FUZZ_EVAL_MAX_HASHED_LIST` |
+
+The width and interval checks are guards: R functions with the closure's
+own formals, so that `width` is found whether it was passed by position,
+by name or by a partial name, that return the bytes the call can write.
+With those in place the slowest single calls found by hand
+(timing one input at a time against the instrumented R) are about a second under ASAN: `order()` or `sort.int()` of
+150,000 strings (0.45 s), `match()` on a list of long character vectors
+(0.7 s), `prettyNum()` of 100,000 numbers with a `big.mark` (0.75 s), and
+`diff(x, differences = 99999)`, an R loop the CPU backstop ends at 1.2 s.
 
 There are no bindings for filesystem, network or process access, `.Internal`,
 `.Call` and friends, namespace or package loading, `eval`, environment
@@ -349,13 +436,15 @@ before:
    `Tailcall` and `forceAndCall` (they evaluate or call what they are
    given), `@<-` (slots are attributes, `class` among them), and the tier 1
    exclusions `class<-`, `oldClass<-` and `on.exit`.
-3. **Pure base closures over `.Internal`**, imported one at a time behind
-   a wrapper whose enclosure is a private environment (the `:` pattern), so
-   the namespace is never reachable: `besselI`, `intToUtf8`, `utf8ToInt`,
-   `strtoi`, `chartr`, `nchar`, `substr`, `rev`, `sort`, `order`, `paste`,
-   `format`, `as.POSIXlt`, `Sys.time` is not one of them. Each of these
-   has a string-driven target already; what eval adds is numeric and
-   type-confused arguments.
+3. **Base closures over `.Internal`** (done, 2026-12): about 125 of them,
+   each behind a shim whose enclosure is a private environment, so the
+   namespace is never reachable; see [Base closures](#base-closures) for
+   the list, the shim and what is left out. `intToUtf8(-1L)` is in this
+   tier. `besselI` and `chartr` are not, because their cost is not bounded
+   by their arguments, and neither is anything date-time: `as.POSIXlt`
+   returns a classed object and dispatches on one. Each of these has a
+   string-driven target already; what eval adds is numeric and
+   type-confused arguments, and results that flow on into other calls.
 
 A denylist over all of base, which is what r-afl did and what PHP's
 `execute` fuzzer does, is not the plan: R has first-class environments, so
@@ -395,9 +484,10 @@ in the corpus in name only. Writing the seeds showed that five tier 2
 names do less here than their place in the allowlist suggests:
 
 - `range` and `xtfrm` hand over to `range.default` and `xtfrm.default`,
-  which they look up from the caller's environment and so do not find.
-  They work when the input defines those, as `seeds/eval/cumulative.R`
-  does, and then call the input's own closure.
+  which they look up from the caller's environment. Until tier 3 bound
+  base's own there they found neither, and worked only when the input
+  defined them, as `seeds/eval/cumulative.R` still does; they then call
+  the input's closure.
 - `unCfillPOSIXlt` accepts an unclassed list of the nine date-time
   components only while their lengths agree or its `balanced` attribute is
   set; filling the short ones needs the `POSIXlt` class.
