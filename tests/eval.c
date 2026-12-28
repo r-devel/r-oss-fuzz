@@ -246,17 +246,22 @@ static void check_names_spelled(void)
 {
     size_t n_primitives = sizeof(eval_primitives) / sizeof(*eval_primitives);
     size_t n_wrappers = sizeof(eval_wrapper_table) / sizeof(*eval_wrapper_table);
+    size_t n_closures = sizeof(eval_closures) / sizeof(*eval_closures);
     char dictionary[PATH_MAX], seeds[PATH_MAX];
     snprintf(dictionary, sizeof(dictionary), "%s/dictionaries/eval.dict", check_repo);
     snprintf(seeds, sizeof(seeds), "%s/seeds/eval", check_repo);
 
     SEXP names, paths, fn, call, missing;
-    Rf_protect(names = Rf_allocVector(STRSXP, (R_xlen_t)(n_primitives + n_wrappers)));
+    Rf_protect(names = Rf_allocVector(STRSXP,
+                                      (R_xlen_t)(n_primitives + n_wrappers + n_closures)));
     for (size_t i = 0; i < n_primitives; i++)
         SET_STRING_ELT(names, (R_xlen_t)i, Rf_mkChar(eval_primitives[i]));
     for (size_t i = 0; i < n_wrappers; i++)
         SET_STRING_ELT(names, (R_xlen_t)(n_primitives + i),
                        Rf_mkChar(eval_wrapper_table[i].name));
+    for (size_t i = 0; i < n_closures; i++)
+        SET_STRING_ELT(names, (R_xlen_t)(n_primitives + n_wrappers + i),
+                       Rf_mkChar(eval_closures[i].name));
     Rf_protect(paths = Rf_allocVector(STRSXP, 2));
     SET_STRING_ELT(paths, 0, Rf_mkChar(dictionary));
     SET_STRING_ELT(paths, 1, Rf_mkChar(seeds));
@@ -328,11 +333,118 @@ static void check_seeds_run(void)
     Rf_unprotect(4);
 }
 
+static void leave_with_long_sequence(void *unused)
+{
+    (void)unused;
+    SEXP sequence;
+    Rf_protect(sequence = R_ParseEvalString("1:2000000", R_BaseEnv));
+    assert(ALTREP(sequence));
+    eval_closure_leave(R_NilValue, sequence);
+    Rf_unprotect(1);
+}
+
+/* Tier 3: base closures behind shims. */
+static void check_closures(void)
+{
+    /* They are base R's own, argument matching and defaults included. */
+    check("sum(sort.int(c(3, 1, 2), dec = TRUE) * 1:3)", 0, 10);
+    check("order(c('b', 'a', 'c'), decreasing = TRUE)[1]", 0, 3);
+    check("sum(match(c(2, 9), c(5, 2), nomatch = 0L))", 0, 2);
+    check("length(unique(list(1, 'a', 1, NULL)))", 0, 3);
+    check("nchar(paste(1:3, c('a', 'b', 'c'), sep = '-', collapse = '+'))", 0, 11);
+    check("format(3.14159, nsmall = 2L, digits = 3L) == '3.14'", 0, 1);
+    check("formatC(42L, width = 6L, flag = '0') == '000042'", 0, 1);
+    check("x <- 'abcdef'; substr(x, 2L, 3L) <- 'ZZ'; x == 'aZZdef'", 0, 1);
+    check("m <- matrix(1:6, 2L); sum(dim(t(m)) * c(10, 1)) + sum(rowSums(m))", 0, 53);
+    check("f <- function(x) rev(x)[1]; f(1:3)", 0, 3);
+    check("sprintf('%5.1f|%s', 2.25, 'a') == '  2.2|a'", 0, 1);
+
+    /* A function the input defines under a method's name is not what
+     * base's code dispatches to, and one under a closure's name shadows
+     * the closure for the input alone. */
+    check("as.character.default <- function(x, ...) 'no'; paste(1) == '1'", 0, 1);
+    check("length.default <- function(x) 99L; sum(lengths(list(1:3, 1)))", 0, 4);
+    check("sort.int <- function(x) 7; rev(order(3:1))[1] + sort.int(1)", 0, 8);
+    check("xtfrm.default <- function(x) 5; order(c(2, 1))[1]", 0, 2);
+
+    /* A classed result loses its class, so nothing dispatches on it. */
+    check("m <- matrix(1:4, 2L); f <- row(m, as.factor = TRUE); "
+          "is.null(attr(f, 'class')) + length(attr(f, 'levels'))", 0, 3);
+    check("m <- matrix(1:4, 2L); print.factor <- function(x) 9; "
+          "is.null(oldClass(col(m, TRUE)))", 0, 1);
+
+    /* Nothing they are given or return is a way out: no closure with
+     * another enclosure, no environment, nothing of the shim's. */
+    const char *blocked[] = {
+        "as.vector(list(quote(system('true'))), 'function')()",
+        "as.vector(list(quote(1)), 'function')", "as.vector(sum)", "unlist(sort.int)",
+        "vector('function', 1L)", "vector('environment', 1L)",
+        "as.vector(1, 'environment')", "as.vector(sort.int, 'list')",
+        "as.list(sort.int)", "as.pairlist(sort.int)", "sort.int[[1]]",
+        "unlist(list(sort.int))[[1]][[1]]", "as.vector(sort.int, 'expression')[[1]][[1]]",
+        ".call(.enter, 0L, list(), NULL)", ".guard.strrep('a', 1)", ".list(1)",
+        ".leave", ".enter", "rev.default(1:3)", "format.default(1)",
+        "lapply(1:3, sum)", "sapply(1:3, sum)", "do.call(sum, list(1))",
+        "Reduce(sum, 1:3)", "outer(1:2, 1:2)", "match.fun('sum')", "body(sum)",
+        "formals(sort.int)", "body(sort.int)", "rank(1:3)", "sample(3)",
+        "grepl('a', 'a')", "chartr('a', 'b', 'a')", "besselJ(1, 1)",
+        "zapsmall(1, 2L, function(x, ina) 1)", ".intervals(3, 5)",
+        "as.symbol('x')", "mean(1:3)", "tryCatch(1)", "Sys.time()",
+        "sort.int(1:3, method = 'radix', decreasing = environment())",
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(*blocked); i++)
+        check(blocked[i], 1, 0);
+    check("is.character(format(sort.int))", 0, 1);
+    check("f <- as.vector(list(quote(x)), 'list'); length(f)", 0, 1);
+
+    /* Work the size of the arguments does not bound; each of these ran
+     * for seconds to minutes, and strrep's wrote 2 GB outside the heap. */
+    check("strrep('a', 2000000000)", 1, 0);
+    check("strrep(times = 2000000000, 'a')", 1, 0);
+    check("x <- rep_len('a', 100000); strrep(x, 1000)", 1, 0);
+    check("nchar(strrep('ab', 1000L))", 0, 2000);
+    check("encodeString('a', width = 2000000000)", 1, 0);
+    check("encodeString('a', 2000000000)", 1, 0);
+    check("format('a', width = 2000000000)", 1, 0);
+    check("format('a', wid = 2000000000)", 1, 0);
+    check("formatC('a', width = -2000000000)", 1, 0);
+    check("formatC(rep_len(1, 1000), 5000)", 1, 0);
+    check("nchar(format('a', width = 1000L))", 0, 1000);
+    check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(s)", 0, 200000);
+    check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(rep_len(s, 100))", 1, 0);
+    check("s <- paste(rep_len('ab', 100000), collapse = ''); substring(s, 1:100, 9)", 1, 0);
+    check("s <- paste(rep_len('ab', 100000), collapse = ''); toupper(list(1:100, s))", 1, 0);
+    check("prettyNum(1234567, big.mark = ',') == '1,234,567'", 0, 1);
+    check("format(1234567, big.mark = ',', big.interval = 2L) == '1,23,45,67'", 0, 1);
+    check("prettyNum(1234567, big.mark = ',', big.interval = '1}(a|aa)*b|x{1')", 1, 0);
+    check("format(1234567, big.mark = ',', big.interval = 1e6)", 1, 0);
+    check("formatC(1.5, small.mark = ' ', small.interval = '1}|x{1')", 1, 0);
+    check("prettyNum(list('a'), big.mark = ',', width = 30000000)", 1, 0);
+    check("length(unique(as.list(1:1000)))", 0, 1000);
+    check("unique(as.list(1:1001))", 1, 0);
+    check("unique(list(sum, max))", 1, 0);
+    check("match(list(1), list(list(1)))", 1, 0);
+    check("duplicated(list(quote(x), quote(y)))", 1, 0);
+    check("y <- vector('pairlist', 1e9)", 1, 0);
+    assert(!R_ToplevelExec(leave_with_long_sequence, NULL));
+
+    /* Every call is charged to the budget and checked against the CPU
+     * backstop, so a loop of calls that never polls still ends. */
+    for (int i = 0; i < 2; i++) {
+        check("x <- double(100000); repeat sort.int(x)", 1, 0);
+        check("s <- as.character(1:50000); repeat order(s, method = 'shell')", 1, 0);
+        check("f <- function(x) unique(x); x <- 1:1000; repeat f(x)", 1, 0);
+        check("x <- double(20000); diff(x, differences = 19999L)", 1, 0);
+        check("sum(sort.int(c(2, 1)))", 0, 3);
+    }
+}
+
 static void run_checks(void *unused)
 {
     (void)unused;
     check_names_spelled();
     check_seeds_run();
+    check_closures();
     check("1 + 2 * 3", 0, 7);
     check("f <- function(x, y = x + 1) y * 2; f(3)", 0, 8);
     check("f <- function(x, y) x; f(42, missing_name)", 0, 42);
