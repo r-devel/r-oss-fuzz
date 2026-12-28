@@ -857,7 +857,8 @@ static void check_closures(void)
         check("x <- double(100000); repeat sort.int(x)", 1, 0);
         check("s <- as.character(1:50000); repeat order(s, method = 'shell')", 1, 0);
         check("f <- function(x) unique(x); x <- 1:1000; repeat f(x)", 1, 0);
-        check("x <- double(20000); diff(x, differences = 19999L)", 1, 0);
+        check("x <- double(20000); repeat diff(x, differences = 3L)", 1, 0);
+        check("sum(diff(c(1, 4, 9, 16), differences = 2L))", 0, 4);
         check("sum(sort.int(c(2, 1)))", 0, 3);
     }
 }

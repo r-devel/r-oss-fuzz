@@ -446,9 +446,9 @@ static SEXP eval_run_init(const char *source, SEXP env)
  * Most of base R's vector code is not behind a primitive but behind a
  * closure that checks its arguments and calls .Internal: sort.int, order,
  * unique, match, substr, nchar, toupper, matrix, cbind, unlist.
- * The string-driven targets reach that C code with one argument shape
- * each; here the input chooses the types, lengths and attributes of every
- * argument.
+ * Dedicated targets reach some of that C code, with one argument shape
+ * each, and some of it nothing else calls; here the input chooses the
+ * types, lengths and attributes of every argument.
  *
  * The input gets none of these closures itself.  Each name is bound to a
  * shim, `function(...) .call(.leave, .external2(.enter, 0L), NAME(...))`,

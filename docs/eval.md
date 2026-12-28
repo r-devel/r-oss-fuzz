@@ -79,10 +79,12 @@ bits (`intToBits`, `packBits`, `bitwAnd`), construction and
 coercion (`vector`, `rep_len`, `as.vector`, `unlist`, `identical`), matrices
 and arrays (`matrix`, `array`, `t`, `aperm`, `cbind`, `rbind`, `rowSums`,
 `diag`, `arrayInd`), and a few numeric ones (`pmin`, `pmax`, `choose`,
-`beta`, `factorial`, `polyroot`, `pretty`). The string-driven targets reach
-the same C code with one argument shape each; here the input chooses the
-type, length and attributes of every argument, and the result goes on into
-the rest of the program.
+`beta`, `factorial`, `polyroot`, `pretty`). Some of that C code a
+dedicated target already reaches, with one argument shape each (`sort`,
+`character`, `encoding`, `coerce`); some no other target calls at all
+(`polyroot`, the matrix and array code, `tabulate`, `findInterval`). Here
+the input chooses the type, length and attributes of every argument, and
+the result goes on into the rest of the program.
 
 They are base's own closures, with their own argument matching and
 defaults, running in the base namespace as they do in a session. The input
@@ -535,9 +537,10 @@ before:
    the list, the shim and what is left out. `intToUtf8(-1L)` is in this
    tier. `besselI` and `chartr` are not, because their cost is not bounded
    by their arguments, and neither is anything date-time: `as.POSIXlt`
-   returns a classed object and dispatches on one. Each of these has a
-   string-driven target already; what eval adds is numeric and
-   type-confused arguments, and results that flow on into other calls.
+   returns a classed object and dispatches on one. Those three have a
+   target of their own already (`nmath`, `character`, `datetime`); what
+   eval adds to the closures it binds is arguments of any type and
+   shape, and results that flow on into other calls.
 
 A denylist over all of base, which is what r-afl did and what PHP's
 `execute` fuzzer does, is not the plan: R has first-class environments, so
