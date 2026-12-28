@@ -1,0 +1,97 @@
+Add R_gc_torture_window(): GC torture that ends itself after a number of
+forced collections.
+
+gctorture() forces a collection at every allocation until R code switches
+it off. The eval target runs a fraction of its inputs under torture to
+find objects that are used after a collection they were not protected
+from, and it cannot leave torture on for a whole input: a C loop that
+allocates an element at a time (as.character() of a long vector, a
+pairlist built cell by cell) never returns to R code, and with a
+collection per element it runs for minutes, which is a timeout report
+and not a finding.
+
+R_gc_torture_window(wait, count, inhibit) forces a collection at each of
+count allocations starting with the wait-th, then stops by itself,
+releasing what inhibit held back. Freed nodes are held back from the
+first forced collection on, not while the window waits to start: until
+then the collector runs as usual, and an input that fills its heap with
+temporaries on the way there still gets there. The harness picks the
+window per input and closes it with a count of zero when the input ends.
+gctorture() and gctorture2() behave as before.
+
+Instrumentation, not a fix. Not for upstream.
+
+diff --git a/src/main/memory.c b/src/main/memory.c
+--- a/src/main/memory.c
++++ b/src/main/memory.c
+@@ -238,7 +238,28 @@
+ static int gc_force_wait = 0;
+ static int gc_force_gap = 0;
+ static Rboolean gc_inhibit_release = FALSE;
+-#define FORCE_GC (gc_pending || (gc_force_wait > 0 ? (--gc_force_wait > 0 ? 0 : (gc_force_wait = gc_force_gap, 1)) : 0))
++/* Forced collections left in a torture window: negative for no limit, and
++   zero once the window is used up, which keeps torture off whatever the
++   wait and the gap say.  See R_gc_torture_window. */
++static int gc_force_left = -1;
++/* Whether a window holds freed nodes back once it starts. */
++static Rboolean gc_force_inhibit = FALSE;
++
++static R_INLINE int gc_force_due(void)
++{
++    if (gc_force_left == 0 || gc_force_wait <= 0 || --gc_force_wait > 0)
++	return 0;
++
++    gc_force_wait = gc_force_gap;
++    if (gc_force_inhibit) {
++	gc_inhibit_release = TRUE;
++	gc_force_inhibit = FALSE;
++    }
++    if (gc_force_left > 0 && --gc_force_left == 0)
++	gc_inhibit_release = FALSE;
++    return 1;
++}
++#define FORCE_GC (gc_pending || gc_force_due())
+ #else
+ # define FORCE_GC gc_pending
+ #endif
+@@ -255,7 +276,8 @@
+     X;						   \
+     gc_force_wait = __wait__;			   \
+     gc_force_gap = __gap__;			   \
+-    gc_inhibit_release = __release__;		   \
++    if (gc_force_left < 0)			   \
++	gc_inhibit_release = __release__;	   \
+ }  while(0)
+ 
+ static void R_gc_internal(R_size_t size_needed);
+@@ -2063,6 +2085,8 @@
+ attribute_hidden
+ void R_gc_torture(int gap, int wait, Rboolean inhibit)
+ {
++    gc_force_left = -1;
++    gc_force_inhibit = FALSE;
+     if (gap != NA_INTEGER && gap >= 0)
+ 	gc_force_wait = gc_force_gap = gap;
+     if (gap > 0) {
+@@ -2078,6 +2102,21 @@
+ #endif
+ }
+ 
++/* Force a collection at every allocation from the wait-th on, count
++   times, then stop; a count of zero stops at once.  gctorture() runs
++   until it is switched off, and only R code can do that: a C loop that
++   allocates an element at a time (as.character() of a long vector) would
++   collect at every one of them however long that took.  With inhibit,
++   freed nodes are held back from the first of those collections until
++   the last; a window's inhibition is gc_force_due's alone, so GC_PROT
++   leaves it be. */
++void R_gc_torture_window(int wait, int count, Rboolean inhibit)
++{
++    R_gc_torture(count > 0 ? 1 : 0, wait, FALSE);
++    gc_force_inhibit = count > 0 && inhibit;
++    gc_force_left = count > 0 ? count : -1;
++}
++
+ attribute_hidden SEXP do_gctorture(SEXP call, SEXP op, SEXP args, SEXP rho)
+ {
+     int gap;

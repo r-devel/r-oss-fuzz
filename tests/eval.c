@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <limits.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include "../harnesses/eval.c"
 
 typedef struct {
@@ -199,6 +200,266 @@ static void check_budget_past_handlers(const char *source, int past_cpu_limit)
     assert(!R_ToplevelExec(check_handler_source, &check));
     assert(!check.caught);
     assert(eval_budget == 0);
+}
+
+/* An input made of source and a trailing comment, which the input's hash
+ * puts under GC stress with a window that holds freed nodes back, or not,
+ * and starts at the input's first allocation, or past its thousandth if
+ * delayed. */
+static size_t stressed_input(const char *source, int inhibit, int delayed,
+                             char *buffer, size_t size)
+{
+    for (unsigned i = 0; i < 1000000; i++) {
+        int wait, input_inhibit;
+        size_t n = (size_t)snprintf(buffer, size, "%s #%u", source, i);
+        assert(n < size);
+        if (eval_gc_stress_window((const uint8_t *)buffer, n, &wait, &input_inhibit) &&
+            (delayed ? wait > 1000 : wait == 1) && input_inhibit == inhibit)
+            return n;
+    }
+    abort();
+}
+
+/* Whether GC torture is on, read the way gctorture2() reports it.  Only
+ * for after a window is closed: putting back a gap that a window left
+ * behind when it ran out would start torture without an end. */
+static int gc_torture_gap(void)
+{
+    return Rf_asInteger(R_ParseEvalString(
+        "local({ old <- gctorture2(0L); gctorture2(old); old })", R_BaseEnv));
+}
+
+/* What GC stress is for: an object that C code does not protect across an
+ * allocation.  Inside a window the allocation collects it, and the read
+ * that follows ends the process (instrumentation/0003); so this runs in a
+ * child, which must not return. */
+static void use_unprotected_object(void *data)
+{
+    eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, *(int *)data);
+
+    /* A vector, not a second cell: without inhibit the freed cell would
+     * be the next one handed out, and the read would be of a live node. */
+    SEXP unprotected = Rf_cons(R_NilValue, R_NilValue);
+    Rf_allocVector(REALSXP, 4);
+    fputs("reading the unprotected object\n", stderr);
+    CAR(unprotected);
+}
+
+/* The windows eval_run opened and closed, in place of the real function. */
+static void (*recorded_window_fn)(int, int, Rboolean);
+static int recorded_opens, recorded_closes, recorded_wait, recorded_inhibit;
+
+static void record_window(int wait, int count, Rboolean inhibit)
+{
+    if (count > 0) {
+        assert(count == FUZZ_EVAL_GC_STRESS_COLLECTIONS);
+        recorded_opens++;
+        recorded_wait = wait;
+        recorded_inhibit = inhibit;
+    } else {
+        recorded_closes++;
+    }
+    recorded_window_fn(wait, count, inhibit);
+}
+
+/* How many of `steps` allocations collect, each one preceded by an
+ * external pointer that nothing protects and a weak reference that says
+ * whether it was collected; first and last are the steps that did, or -1. */
+static int count_collecting_steps(int steps, int *first, int *last)
+{
+    int collected = 0;
+    *first = *last = -1;
+
+    for (int i = 0; i < steps; i++) {
+        SEXP reference;
+        Rf_protect(reference = R_MakeWeakRef(R_MakeExternalPtr(NULL, R_NilValue, R_NilValue),
+                                             R_NilValue,
+                                             R_NilValue,
+                                             FALSE));
+        Rf_allocVector(REALSXP, 4);
+        /* A collected key is cleared when its finalizer is run. */
+        R_RunPendingFinalizers();
+        if (R_WeakRefKey(reference) == R_NilValue) {
+            collected++;
+            if (*first < 0)
+                *first = i;
+            *last = i;
+        }
+        Rf_unprotect(1);
+    }
+    return collected;
+}
+
+/* More temporaries than the vector heap holds at once, which is fine as
+ * long as each is released when it is collected. */
+static void allocate_temporaries(void *unused)
+{
+    (void)unused;
+    for (int i = 0; i < 100; i++)
+        Rf_allocVector(REALSXP, 100000);
+}
+
+static void check_gc_stress(void)
+{
+    /* The selection is a fraction of all inputs, the same every time,
+     * with windows that start at once and windows that start late. */
+    int stressed = 0, immediate = 0, late = 0;
+    for (unsigned i = 0; i < 32000; i++) {
+        char source[32];
+        int wait, inhibit, again_wait, again_inhibit;
+        size_t n = (size_t)snprintf(source, sizeof(source), "x <- %u", i);
+        if (!eval_gc_stress_window((const uint8_t *)source, n, &wait, &inhibit))
+            continue;
+        stressed++;
+        immediate += wait == 1;
+        late += wait > 1 << (FUZZ_EVAL_GC_STRESS_START_BITS - 1);
+        assert(wait >= 1 && wait <= 1 << FUZZ_EVAL_GC_STRESS_START_BITS);
+        assert(eval_gc_stress_window((const uint8_t *)source, n, &again_wait, &again_inhibit));
+        assert(wait == again_wait && inhibit == again_inhibit);
+    }
+    assert(stressed > 32000 / FUZZ_EVAL_GC_STRESS_ONE_IN / 2 &&
+           stressed < 32000 / FUZZ_EVAL_GC_STRESS_ONE_IN * 2);
+    assert(immediate > 0 && late > 0 && immediate + late < stressed);
+
+    /* The rest needs instrumentation/0010.  A stock R has no such
+     * function and the harness runs unstressed on it; where the R is
+     * known to be instrumented, EVAL_CHECK_GC_STRESS=1 makes a failed
+     * lookup a failure here and not a quiet skip. */
+    if (eval_gc_torture_window == NULL) {
+        assert(getenv("EVAL_CHECK_GC_STRESS") == NULL);
+        puts("eval harness GC stress checks skipped: no R_gc_torture_window");
+        return;
+    }
+
+    for (int inhibit = 0; inhibit < 2; inhibit++) {
+        /* A window collects at FUZZ_EVAL_GC_STRESS_COLLECTIONS
+         * allocations and then ends by itself; each step here makes
+         * three.  Without one, 200 small allocations do not collect. */
+        int first, last;
+        R_gc();
+        assert(count_collecting_steps(200, &first, &last) == 0);
+
+        eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        int collected = count_collecting_steps(200, &first, &last);
+        assert(collected >= FUZZ_EVAL_GC_STRESS_COLLECTIONS / 3 &&
+               collected <= FUZZ_EVAL_GC_STRESS_COLLECTIONS);
+        assert(first == 0 && last < FUZZ_EVAL_GC_STRESS_COLLECTIONS);
+        assert(count_collecting_steps(200, &first, &last) == 0);
+        eval_gc_torture_window(0, 0, FALSE);
+        assert(gc_torture_gap() == 0);
+
+        /* It starts at the allocation it is told to. */
+        eval_gc_torture_window(100, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        collected = count_collecting_steps(200, &first, &last);
+        assert(collected >= FUZZ_EVAL_GC_STRESS_COLLECTIONS / 3 &&
+               collected <= FUZZ_EVAL_GC_STRESS_COLLECTIONS);
+        assert(first >= 100 / 3 - 1 && first <= 100 / 3 + 1);
+        assert(last < first + FUZZ_EVAL_GC_STRESS_COLLECTIONS);
+        assert(count_collecting_steps(200, &first, &last) == 0);
+        eval_gc_torture_window(0, 0, FALSE);
+        assert(gc_torture_gap() == 0);
+
+        /* Freed nodes are held back from the window's first collection
+         * to its last, and not while it waits to start, when a heap full
+         * of temporaries could not be emptied. */
+        assert(R_ToplevelExec(allocate_temporaries, NULL));
+        eval_gc_torture_window(1 << 30, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        assert(R_ToplevelExec(allocate_temporaries, NULL));
+
+        /* The first collection is at the cell's own allocation and the
+         * second frees it; the ones after are still inside the window,
+         * where a cell that is held back is not handed out again. */
+        eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        SEXP freed = Rf_cons(R_NilValue, R_NilValue);
+        Rf_allocVector(REALSXP, 4);
+        int reused = 0;
+        for (int i = 0; i < FUZZ_EVAL_GC_STRESS_COLLECTIONS - 3; i++)
+            reused |= Rf_cons(R_NilValue, R_NilValue) == freed;
+        assert(!inhibit || !reused);
+        eval_gc_torture_window(0, 0, FALSE);
+
+        /* A freed compact sequence does not send the next collection
+         * after its filled payload (instrumentation/0002). */
+        R_ParseEvalString("1:10", R_BaseEnv);
+        eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        for (int i = 0; i < FUZZ_EVAL_GC_STRESS_COLLECTIONS; i++)
+            Rf_allocVector(REALSXP, 4);
+        eval_gc_torture_window(0, 0, FALSE);
+
+        /* eval_run opens the window the input's hash chose, runs a
+         * stressed input as any other, whether it completes, stops at an
+         * error or runs out of budget, and closes the window after it. */
+        static char input[FUZZ_MAX_INPUT];
+        const char *sources[] = {
+            "f <- function(n) { s <- 0; for (i in 1:n) s <- s + i; s }; f(100)",
+            "x <- list(a = 1:3); x[[1]][2] <- 9L; missing_name",
+            "repeat {}",
+            "if (",
+        };
+        recorded_window_fn = eval_gc_torture_window;
+        eval_gc_torture_window = record_window;
+        for (size_t i = 0; i < sizeof(sources) / sizeof(*sources); i++) {
+            for (int delayed = 0; delayed < 2; delayed++) {
+                int wait, input_inhibit;
+                size_t size = stressed_input(sources[i], inhibit, delayed, input, sizeof(input));
+                assert(eval_gc_stress_window((const uint8_t *)input, size, &wait, &input_inhibit));
+
+                recorded_opens = recorded_closes = 0;
+                eval_run((const uint8_t *)input, size);
+                assert(recorded_opens == 1 && recorded_closes == 1);
+                assert(recorded_wait == wait && recorded_inhibit == inhibit);
+                assert(eval_budget == 0);
+                assert(gc_torture_gap() == 0);
+            }
+        }
+
+        /* An input the hash did not choose opens none. */
+        for (unsigned i = 0; ; i++) {
+            int wait, input_inhibit;
+            size_t size = (size_t)snprintf(input, sizeof(input), "x <- 1 #%u", i);
+            if (eval_gc_stress_window((const uint8_t *)input, size, &wait, &input_inhibit))
+                continue;
+            recorded_opens = recorded_closes = 0;
+            eval_run((const uint8_t *)input, size);
+            assert(recorded_opens == 0 && recorded_closes == 0);
+            break;
+        }
+        eval_gc_torture_window = recorded_window_fn;
+
+        /* And inside a window a missing PROTECT is fatal: the read ends
+         * the process with the diagnostic, not with an R error, which
+         * the harness would catch and the fuzzer never see. */
+        int fds[2];
+        assert(pipe(fds) == 0);
+        fflush(NULL);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            /* The child is this thread, the one R runs on. */
+            dup2(fds[1], STDERR_FILENO);
+            R_ToplevelExec(use_unprotected_object, &inhibit);
+            _exit(0);
+        }
+        close(fds[1]);
+
+        char output[4096];
+        size_t length = 0;
+        ssize_t n;
+        while (length < sizeof(output) - 1 &&
+               (n = read(fds[0], output + length, sizeof(output) - 1 - length)) > 0)
+            length += (size_t)n;
+        output[length] = '\0';
+        close(fds[0]);
+
+        int status;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) != 0));
+        const char *reading = strstr(output, "reading the unprotected object");
+        assert(reading != NULL && strstr(reading, "unprotected object (") != NULL);
+    }
+
+    check("40 + 2", 0, 42);
+    puts("eval harness GC stress checks passed");
 }
 
 /* Whether compiler::compile() is bccompile.c (features/0001) rather than
@@ -949,6 +1210,7 @@ static void run_checks(void *unused)
 
     check("40 + 2", 0, 42);
     puts("eval harness checks passed");
+    check_gc_stress();
 }
 
 /* AFL++'s driver forks its forkserver after LLVMFuzzerInitialize, so

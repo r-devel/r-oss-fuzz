@@ -30,6 +30,7 @@
 #define FUZZ_R_MAX_VSIZE "8Mb"
 #include "common.h"
 
+#include <dlfcn.h>
 #include <time.h>
 #include <R_ext/eventloop.h>   /* R_PolledEvents */
 #include <R_ext/Rdynload.h>    /* DL_FUNC */
@@ -60,6 +61,51 @@
  * assignment into a list is refused by the vector heap.  At 56 bytes a
  * node this is 28 MB. */
 #define FUZZ_EVAL_MAX_NODES 500000
+
+/*
+ * GC stress.
+ *
+ * The commonest memory bug in R's C code is an object that is not
+ * PROTECTed across an allocation.  It is harmless until a collection runs
+ * at exactly that allocation, which in a short input almost never
+ * happens, so one input in FUZZ_EVAL_GC_STRESS_ONE_IN runs with a
+ * collection forced at every allocation, for
+ * FUZZ_EVAL_GC_STRESS_COLLECTIONS allocations.  An object the collector
+ * frees while C code still holds it is then caught at its next use: a
+ * large vector by ASAN, a node by the strict-barrier accessor checks and
+ * the sentinel fill (instrumentation/0002, 0003).
+ *
+ * The window is short and the stressed inputs few because a forced
+ * collection is a full one in this build (PROTECTCHECK) and costs about
+ * 12 ms under ASAN, as much as ten ordinary inputs: one input in 32 for
+ * 500 collections halved the target's throughput over a fixed corpus, one
+ * in 16 for 32 still made it 1.8 times slower, and these values make it
+ * 1.04 times.  The window starts where the input's bytes say: a hash
+ * of them picks whether the input is stressed, the allocation the window
+ * starts at (from the first to the 131072nd: the number of bits in the
+ * start is uniform, so about one window in nine starts at the first
+ * allocation and one in thirty-six past the 65536th) and whether freed
+ * nodes are held back for the rest of the window instead of being handed
+ * out again.  Held back, a stale node is recognised at any use before
+ * the window ends (after that it can be handed out again, and a use of
+ * it is a use of the new object), but a large vector is not returned to
+ * malloc, where ASAN would see a stale read of its data; so half the
+ * stressed inputs run each way.  The window is a function of the input
+ * alone, so a testcase replays with the window it was found with; which
+ * allocation the window then starts at can still depend on what earlier
+ * inputs left in the session (common.h), as any finding can.
+ *
+ * The window needs instrumentation/0010: gctorture() cannot end by
+ * itself, and a C loop that allocates an element at a time would collect
+ * at every one.  The function is looked up at start-up, so that a build
+ * whose R lacks the patch still links, and runs every input unstressed.
+ */
+#define FUZZ_EVAL_GC_STRESS_ONE_IN 64
+#define FUZZ_EVAL_GC_STRESS_COLLECTIONS 8
+#define FUZZ_EVAL_GC_STRESS_START_BITS 17
+
+/* R_gc_torture_window(wait, count, inhibit), or NULL without it. */
+static void (*eval_gc_torture_window)(int, int, Rboolean);
 
 /* The allowlist frame, the wrappers frame below it, compiler::compile, and
  * the closure that puts the allowlist frame's attributes back, with the
@@ -1020,6 +1066,31 @@ static SEXP eval_source(const eval_input_t *input, int *error)
     return *error ? R_NilValue : result;
 }
 
+/* Whether the input runs under GC stress, and with which window; see GC
+ * stress above.  FNV-1a over the bytes. */
+static int eval_gc_stress_window(const uint8_t *data, size_t size,
+                                 int *wait, int *inhibit)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < size; i++)
+        hash = (hash ^ data[i]) * UINT64_C(0x100000001b3);
+
+    if (hash % FUZZ_EVAL_GC_STRESS_ONE_IN != 0)
+        return 0;
+    hash /= FUZZ_EVAL_GC_STRESS_ONE_IN;
+
+    *inhibit = (int)(hash & 1);
+    hash >>= 1;
+
+    /* The start has a uniformly chosen number of bits, so that the first
+     * allocations of an input, which every input makes, are not the only
+     * ones a window ever covers. */
+    unsigned bits = (unsigned)(hash % (FUZZ_EVAL_GC_STRESS_START_BITS + 1));
+    hash /= FUZZ_EVAL_GC_STRESS_START_BITS + 1;
+    *wait = 1 + (int)(hash % (UINT64_C(1) << bits));
+    return 1;
+}
+
 static void eval_one(void *data)
 {
     int error = 0;
@@ -1029,8 +1100,20 @@ static void eval_one(void *data)
 static void eval_run(const uint8_t *data, size_t size)
 {
     eval_input_t input = { data, size };
+    int wait, inhibit;
+    int stress = eval_gc_torture_window != NULL &&
+        eval_gc_stress_window(data, size, &wait, &inhibit);
+
+    if (stress)
+        eval_gc_torture_window(wait, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+
     /* A jump past eval_source (an interrupt, not an error) skips its resets. */
-    if (!R_ToplevelExec(eval_one, &input)) {
+    int completed = R_ToplevelExec(eval_one, &input);
+
+    if (stress)
+        eval_gc_torture_window(0, 0, FALSE);
+
+    if (!completed) {
         eval_budget = 0;
         R_ToplevelExec(eval_reset_builtins_exec, NULL);
     }
@@ -1092,6 +1175,19 @@ int fuzz_target_init(int *argc, char ***argv)
 
     eval_compile_fn = eval_run_init(eval_compiler_setup, R_BaseEnv);
     R_PreserveObject(eval_compile_fn);
+
+    /* Say which, since stress going missing would otherwise show only as
+     * findings that never come. */
+    void *self = dlopen(NULL, RTLD_LAZY);
+    if (self != NULL)
+        eval_gc_torture_window =
+            (void (*)(int, int, Rboolean))dlsym(self, "R_gc_torture_window");
+    if (eval_gc_torture_window != NULL)
+        fprintf(stderr, "eval: GC stress on one input in %d\n",
+                FUZZ_EVAL_GC_STRESS_ONE_IN);
+    else
+        fprintf(stderr, "eval: no GC stress, this R has no R_gc_torture_window "
+                        "(instrumentation/0010)\n");
 
     R_PolledEvents = eval_poll_budget;
     eval_run((const uint8_t *)eval_warmup_source, strlen(eval_warmup_source));
