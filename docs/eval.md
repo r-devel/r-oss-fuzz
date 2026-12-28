@@ -279,14 +279,21 @@ and
 turn into a crash.
 
 Everything about the window is a function of the input's bytes, so a
-finding reproduces from its testcase. A hash of them decides whether the
-input is stressed, which allocation the window starts at (between the
-first and the 131072nd, small starts as likely as large ones, so that the
-parser and the compiler are not all a window ever covers), and whether
-freed nodes are held back from the window's first collection until it
-ends instead of being handed out again. Held back, a stale node is recognised however late it is used,
-but a large vector then stays allocated, where ASAN cannot see a stale
-read of its data; half the stressed inputs run each way.
+testcase replays with the window it was found with. A hash of them decides
+whether the input is stressed, which allocation the window starts at, and
+whether freed nodes are held back from the window's first collection until
+it ends instead of being handed out again. The start is between the first
+allocation and the 131072nd, with a uniformly chosen number of bits: about
+one window in nine starts at the first allocation and one in thirty-six
+past the 65536th, which favours the early allocations every input makes
+without leaving the parser and the compiler as all a window ever covers.
+Held back, a stale node is recognised however late it is used, but a large
+vector then stays allocated, where ASAN cannot see a stale read of its
+data; half the stressed inputs run each way. What the same window covers
+can still differ between a fuzzing session and a fresh process, because
+earlier inputs leave symbols behind and the parser then allocates
+differently; that is true of any finding here, and a stress finding that
+does not replay alone is replayed after the inputs that preceded it.
 
 The window is short, and the stressed inputs few, because a forced
 collection is expensive: the strict-barrier build makes every collection a
@@ -452,6 +459,11 @@ scripts/check-eval.sh
 # For an instrumented installation, choose matching flags, for example:
 R_BIN=Rdevel CC=clang CFLAGS='-fsanitize=address,undefined' scripts/check-eval.sh
 ```
+
+With `EVAL_CHECK_GC_STRESS=1` in the environment the checks fail, instead
+of skipping the GC stress part, when the R they run on has no
+`R_gc_torture_window`; set it wherever the R is built with
+`instrumentation/`.
 
 [`tests/eval.c`](../tests/eval.c) includes the harness and checks results
 of closures, promises, lexical capture, indexing, copy-on-modify and loops;

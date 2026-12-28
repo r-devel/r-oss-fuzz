@@ -202,16 +202,18 @@ static void check_budget_past_handlers(const char *source, int past_cpu_limit)
 }
 
 /* An input made of source and a trailing comment, which the input's hash
- * puts under GC stress with a window that starts at its first allocation
- * and holds freed nodes back, or not. */
-static size_t stressed_input(const char *source, int inhibit, char *buffer, size_t size)
+ * puts under GC stress with a window that holds freed nodes back, or not,
+ * and starts at the input's first allocation, or past its thousandth if
+ * delayed. */
+static size_t stressed_input(const char *source, int inhibit, int delayed,
+                             char *buffer, size_t size)
 {
     for (unsigned i = 0; i < 1000000; i++) {
         int wait, input_inhibit;
         size_t n = (size_t)snprintf(buffer, size, "%s #%u", source, i);
         assert(n < size);
         if (eval_gc_stress_window((const uint8_t *)buffer, n, &wait, &input_inhibit) &&
-            wait == 1 && input_inhibit == inhibit)
+            (delayed ? wait > 1000 : wait == 1) && input_inhibit == inhibit)
             return n;
     }
     abort();
@@ -298,13 +300,9 @@ static void allocate_temporaries(void *unused)
 
 static void check_gc_stress(void)
 {
-    if (eval_gc_torture_window == NULL) {
-        puts("eval harness GC stress checks skipped: no R_gc_torture_window");
-        return;
-    }
-
-    /* The selection is a fraction of all inputs, the same every time. */
-    int stressed = 0;
+    /* The selection is a fraction of all inputs, the same every time,
+     * with windows that start at once and windows that start late. */
+    int stressed = 0, immediate = 0, late = 0;
     for (unsigned i = 0; i < 32000; i++) {
         char source[32];
         int wait, inhibit, again_wait, again_inhibit;
@@ -312,12 +310,25 @@ static void check_gc_stress(void)
         if (!eval_gc_stress_window((const uint8_t *)source, n, &wait, &inhibit))
             continue;
         stressed++;
+        immediate += wait == 1;
+        late += wait > 1 << (FUZZ_EVAL_GC_STRESS_START_BITS - 1);
         assert(wait >= 1 && wait <= 1 << FUZZ_EVAL_GC_STRESS_START_BITS);
         assert(eval_gc_stress_window((const uint8_t *)source, n, &again_wait, &again_inhibit));
         assert(wait == again_wait && inhibit == again_inhibit);
     }
     assert(stressed > 32000 / FUZZ_EVAL_GC_STRESS_ONE_IN / 2 &&
            stressed < 32000 / FUZZ_EVAL_GC_STRESS_ONE_IN * 2);
+    assert(immediate > 0 && late > 0 && immediate + late < stressed);
+
+    /* The rest needs instrumentation/0010.  A stock R has no such
+     * function and the harness runs unstressed on it; where the R is
+     * known to be instrumented, EVAL_CHECK_GC_STRESS=1 makes a failed
+     * lookup a failure here and not a quiet skip. */
+    if (eval_gc_torture_window == NULL) {
+        assert(getenv("EVAL_CHECK_GC_STRESS") == NULL);
+        puts("eval harness GC stress checks skipped: no R_gc_torture_window");
+        return;
+    }
 
     for (int inhibit = 0; inhibit < 2; inhibit++) {
         /* A window collects at FUZZ_EVAL_GC_STRESS_COLLECTIONS
@@ -387,13 +398,18 @@ static void check_gc_stress(void)
         recorded_window_fn = eval_gc_torture_window;
         eval_gc_torture_window = record_window;
         for (size_t i = 0; i < sizeof(sources) / sizeof(*sources); i++) {
-            size_t size = stressed_input(sources[i], inhibit, input, sizeof(input));
-            recorded_opens = recorded_closes = 0;
-            eval_run((const uint8_t *)input, size);
-            assert(recorded_opens == 1 && recorded_closes == 1);
-            assert(recorded_wait == 1 && recorded_inhibit == inhibit);
-            assert(eval_budget == 0);
-            assert(gc_torture_gap() == 0);
+            for (int delayed = 0; delayed < 2; delayed++) {
+                int wait, input_inhibit;
+                size_t size = stressed_input(sources[i], inhibit, delayed, input, sizeof(input));
+                assert(eval_gc_stress_window((const uint8_t *)input, size, &wait, &input_inhibit));
+
+                recorded_opens = recorded_closes = 0;
+                eval_run((const uint8_t *)input, size);
+                assert(recorded_opens == 1 && recorded_closes == 1);
+                assert(recorded_wait == wait && recorded_inhibit == inhibit);
+                assert(eval_budget == 0);
+                assert(gc_torture_gap() == 0);
+            }
         }
 
         /* An input the hash did not choose opens none. */

@@ -71,13 +71,17 @@
  * in 16 for 32 still made it 1.8 times slower, and these values make it
  * 1.04 times.  The window starts where the input's bytes say: a hash
  * of them picks whether the input is stressed, the allocation the window
- * starts at (from the first to the 131072nd, small starts being as
- * likely as large ones) and whether freed nodes are held back for the
- * rest of the window instead of being handed out again.  Held back, a
- * stale node is recognised however late it is used, but a large vector
- * is not returned to malloc, where ASAN would see a stale read of its
- * data; so half the stressed inputs run each way.  Everything is a
- * function of the input, so a finding reproduces from its testcase.
+ * starts at (from the first to the 131072nd: the number of bits in the
+ * start is uniform, so about one window in nine starts at the first
+ * allocation and one in thirty-six past the 65536th) and whether freed
+ * nodes are held back for the rest of the window instead of being handed
+ * out again.  Held back, a stale node is recognised however late it is
+ * used, but a large vector is not returned to malloc, where ASAN would
+ * see a stale read of its data; so half the stressed inputs run each
+ * way.  The window is a function of the input alone, so a testcase
+ * replays with the window it was found with; which allocation the
+ * window then starts at can still depend on what earlier inputs left in
+ * the session (common.h), as any finding can.
  *
  * The window needs instrumentation/0010: gctorture() cannot end by
  * itself, and a C loop that allocates an element at a time would collect
