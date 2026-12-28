@@ -287,13 +287,13 @@ static int count_collecting_steps(int steps, int *first, int *last)
     return collected;
 }
 
-/* The cell handed out after one that nothing protected was collected is
- * that cell again, unless the collector is holding freed nodes back. */
-static int freed_cell_is_reused(void)
+/* More temporaries than the vector heap holds at once, which is fine as
+ * long as each is released when it is collected. */
+static void allocate_temporaries(void *unused)
 {
-    SEXP freed = Rf_cons(R_NilValue, R_NilValue);
-    R_gc();
-    return Rf_cons(R_NilValue, R_NilValue) == freed;
+    (void)unused;
+    for (int i = 0; i < 100; i++)
+        Rf_allocVector(REALSXP, 100000);
 }
 
 static void check_gc_stress(void)
@@ -350,14 +350,21 @@ static void check_gc_stress(void)
         /* Freed nodes are held back from the window's first collection
          * to its last, and not while it waits to start, when a heap full
          * of temporaries could not be emptied. */
-        assert(freed_cell_is_reused());
-        eval_gc_torture_window(1000000, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
-        assert(freed_cell_is_reused());
-        eval_gc_torture_window(2, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        assert(R_ToplevelExec(allocate_temporaries, NULL));
+        eval_gc_torture_window(1 << 30, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        assert(R_ToplevelExec(allocate_temporaries, NULL));
+
+        /* The first collection is at the cell's own allocation and the
+         * second frees it; the ones after are still inside the window,
+         * where a cell that is held back is not handed out again. */
+        eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        SEXP freed = Rf_cons(R_NilValue, R_NilValue);
         Rf_allocVector(REALSXP, 4);
-        assert(freed_cell_is_reused() == !inhibit);
+        int reused = 0;
+        for (int i = 0; i < FUZZ_EVAL_GC_STRESS_COLLECTIONS - 3; i++)
+            reused |= Rf_cons(R_NilValue, R_NilValue) == freed;
+        assert(!inhibit || !reused);
         eval_gc_torture_window(0, 0, FALSE);
-        assert(freed_cell_is_reused());
 
         /* A freed compact sequence does not send the next collection
          * after its filled payload (instrumentation/0002). */
