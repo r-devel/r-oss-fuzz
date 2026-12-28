@@ -275,6 +275,68 @@ budget lets an input build; on the 8 MiB main-thread stack those were
 the first crashes the fuzzer found, and ones plain R also reports as
 "segfault from C stack overflow".
 
+## GC stress
+
+The commonest memory bug in R's C code is an object that is not
+`PROTECT`ed across an allocation. Nothing goes wrong unless a garbage
+collection runs at exactly that allocation, and in an input that lives for
+a millisecond almost none do, so the fuzzer can execute the faulty line a
+million times and never see it fail. One input in 64 therefore runs under
+GC stress: a collection is forced at every allocation, for a window of 8
+allocations. An object the collector frees while C code still holds it is
+then caught at its next use, a large vector by ASAN and a node by the
+strict-barrier accessor checks, which
+[`instrumentation/0002`](../instrumentation/0002-memory-fill-freed-node-payloads.patch)
+and
+[`0003`](../instrumentation/0003-memory-abort-on-freed-object-access.patch)
+turn into a crash.
+
+Everything about the window is a function of the input's bytes, so a
+testcase replays with the window it was found with. A hash of them decides
+whether the input is stressed, which allocation the window starts at, and
+whether freed nodes are held back from the window's first collection until
+it ends instead of being handed out again. The start is between the first
+allocation and the 131072nd, with a uniformly chosen number of bits: about
+one window in nine starts at the first allocation and one in thirty-six
+past the 65536th, which favours the early allocations every input makes
+without leaving the parser and the compiler as all a window ever covers.
+Held back, a stale node is recognised at any use before the window ends;
+after that it can be handed out again, and whether a later use is caught
+depends on whether it has been. A large vector that is held back stays
+allocated, where ASAN cannot see a stale read of its data; so half the
+stressed inputs run each way. What the same window covers
+can still differ between a fuzzing session and a fresh process, because
+earlier inputs leave symbols behind and the parser then allocates
+differently; that is true of any finding here, and a stress finding that
+does not replay alone is replayed after the inputs that preceded it.
+
+The window is short, and the stressed inputs few, because a forced
+collection is expensive: the strict-barrier build makes every collection a
+full one, about 12 ms under ASAN, which is ten ordinary executions. Over
+one fixed corpus, one input in 32 with a window of 500 halved the target's
+throughput (200 s to 396 s for 3010 inputs), one in 16 with a window of 32
+still made it 1.8 times slower, and one in 64 with a window of 8 makes it
+1.04 times slower (200 s to 208 s for 4237 inputs). None of the three
+five-minute runs found anything, so what the stress buys is not yet known;
+a target of its own, stressed on every input, would not slow this one down
+and is the alternative if it proves worth more. The window also has to end
+by itself: `gctorture()` stays on
+until R code switches it off, and a C loop that allocates an element at a
+time (`as.character()` of a long vector) would collect at every one, for
+minutes.
+[`instrumentation/0010`](../instrumentation/0010-memory-gc-torture-window.patch)
+adds the bounded form. The harness looks the function up at start-up and
+says on stderr whether it found it; without the patch every input runs
+unstressed.
+
+A finding made under stress often carries the collector in its stack or
+an "unprotected object" message before it, but need not: code that reads
+a freed node's payload without the accessor checks faults later, on an
+address made of the `0xDE` fill. Replaying the testcase's bytes with the
+instrumented harness opens the same window. Outside the harness, run the
+testcase under `gctorture(TRUE)`, which collects at every allocation of
+the whole input, not only the window's.
+
 ## Reproducing a finding
 
 Every function the input can call is a base primitive, so the restricted
@@ -419,6 +481,11 @@ scripts/check-eval.sh
 # For an instrumented installation, choose matching flags, for example:
 R_BIN=Rdevel CC=clang CFLAGS='-fsanitize=address,undefined' scripts/check-eval.sh
 ```
+
+With `EVAL_CHECK_GC_STRESS=1` in the environment the checks fail, instead
+of skipping the GC stress part, when the R they run on has no
+`R_gc_torture_window`; set it wherever the R is built with
+`instrumentation/`.
 
 [`tests/eval.c`](../tests/eval.c) includes the harness and checks results
 of closures, promises, lexical capture, indexing, copy-on-modify and loops;
