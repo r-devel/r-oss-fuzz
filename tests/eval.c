@@ -287,6 +287,15 @@ static int count_collecting_steps(int steps, int *first, int *last)
     return collected;
 }
 
+/* The cell handed out after one that nothing protected was collected is
+ * that cell again, unless the collector is holding freed nodes back. */
+static int freed_cell_is_reused(void)
+{
+    SEXP freed = Rf_cons(R_NilValue, R_NilValue);
+    R_gc();
+    return Rf_cons(R_NilValue, R_NilValue) == freed;
+}
+
 static void check_gc_stress(void)
 {
     if (eval_gc_torture_window == NULL) {
@@ -315,6 +324,7 @@ static void check_gc_stress(void)
          * allocations and then ends by itself; each step here makes
          * three.  Without one, 200 small allocations do not collect. */
         int first, last;
+        R_gc();
         assert(count_collecting_steps(200, &first, &last) == 0);
 
         eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
@@ -336,6 +346,26 @@ static void check_gc_stress(void)
         assert(count_collecting_steps(200, &first, &last) == 0);
         eval_gc_torture_window(0, 0, FALSE);
         assert(gc_torture_gap() == 0);
+
+        /* Freed nodes are held back from the window's first collection
+         * to its last, and not while it waits to start, when a heap full
+         * of temporaries could not be emptied. */
+        assert(freed_cell_is_reused());
+        eval_gc_torture_window(1000000, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        assert(freed_cell_is_reused());
+        eval_gc_torture_window(2, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        Rf_allocVector(REALSXP, 4);
+        assert(freed_cell_is_reused() == !inhibit);
+        eval_gc_torture_window(0, 0, FALSE);
+        assert(freed_cell_is_reused());
+
+        /* A freed compact sequence does not send the next collection
+         * after its filled payload (instrumentation/0002). */
+        R_ParseEvalString("1:10", R_BaseEnv);
+        eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+        for (int i = 0; i < FUZZ_EVAL_GC_STRESS_COLLECTIONS; i++)
+            Rf_allocVector(REALSXP, 4);
+        eval_gc_torture_window(0, 0, FALSE);
 
         /* eval_run opens the window the input's hash chose, runs a
          * stressed input as any other, whether it completes, stops at an

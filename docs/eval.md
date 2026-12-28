@@ -283,8 +283,8 @@ finding reproduces from its testcase. A hash of them decides whether the
 input is stressed, which allocation the window starts at (between the
 first and the 131072nd, small starts as likely as large ones, so that the
 parser and the compiler are not all a window ever covers), and whether
-freed nodes are held back until the window ends instead of being handed
-out again. Held back, a stale node is recognised however late it is used,
+freed nodes are held back from the window's first collection until it
+ends instead of being handed out again. Held back, a stale node is recognised however late it is used,
 but a large vector then stays allocated, where ASAN cannot see a stale
 read of its data; half the stressed inputs run each way.
 
@@ -307,10 +307,13 @@ adds the bounded form. The harness looks the function up at start-up and
 says on stderr whether it found it; without the patch every input runs
 unstressed.
 
-A finding made under stress carries the collector in its stack or an
-"unprotected object" message before it. To reproduce one outside the
-harness, run the testcase under `gctorture(TRUE)`, which collects at
-every allocation of the whole input, not only the window's.
+A finding made under stress often carries the collector in its stack or
+an "unprotected object" message before it, but need not: code that reads
+a freed node's payload without the accessor checks faults later, on an
+address made of the `0xDE` fill. Replaying the testcase's bytes with the
+instrumented harness opens the same window. Outside the harness, run the
+testcase under `gctorture(TRUE)`, which collects at every allocation of
+the whole input, not only the window's.
 
 ## Reproducing a finding
 
