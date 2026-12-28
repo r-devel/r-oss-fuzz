@@ -90,7 +90,7 @@ defaults, running in the base namespace as they do in a session. The input
 gets none of them. Each name is bound to a shim,
 `function(...) .call(.leave, .call(.enter, flags, .list(...)), NAME(...))`,
 in the frame the five wrappers are in. The shim's enclosure holds the base
-closures under their names, `.Call`, `list` and the harness's two entry
+closures under their names, `.Call`, `list` and the harness's entry
 points under names the input has no binding for, and nothing else; above it
 is `emptyenv()`. A shim's body is names only, so one that was somehow taken
 apart would give away nothing that can be called. The shim is what keeps
@@ -131,21 +131,24 @@ bound and which do not poll: the Bessel functions and `psigamma` (linear
 in the order, per element), `pmatch` and `charmatch` (every string against
 every other), `chartr` (a range expands to millions of table entries).
 
-Four kinds of call to what is bound have the same problem, and the shim
+Five kinds of call to what is bound have the same problem, and the shim
 refuses them on entry. It passes the arguments to the harness to look at,
-which forces them before the closure would; these closures all force
-theirs at once.
+which forces every argument the caller supplied before the closure runs.
+Base would leave one it does not use unevaluated, the branch `ifelse()`
+does not take for instance, so a call can fail here that succeeds in R.
 
 | Refused | Why | Limit |
 |---------|-----|-------|
-| the longest string in the arguments times the longest argument above 4,000,000 | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `nchar()` of one over the other is 10^12 bytes | `FUZZ_EVAL_MAX_STRING_WORK` |
-| `strrep(x, times)`, and `width` (and `formatC`'s `digits`) in `format`, `formatC` and `encodeString`, when the bytes written exceed the same number | they make strings no argument holds, in buffers the heap limit does not count: `strrep("a", 2e9)` took 17 s and 2 GB, `encodeString("a", width = 2e9)` 10 s | the same |
+| arguments with more than 4,000,000 strings and list elements between them, counting a shared element once for every path to it | `x <- list(x, x)`, forty times, is forty small lists and 2^40 paths, and everything that walks a list walks the paths; lists that share nothing cannot hold this many elements in the heap | `FUZZ_EVAL_MAX_STRING_WORK` |
+| the longest string in the arguments times the most strings an argument can become above 4,000,000 | a string function is linear in its string for every element it is recycled over, and a 4 MB string and a 500,000-element vector both fit in the heap: `nchar()` of one over the other is 10^12 bytes. A list counts for its elements' elements, and one for an element that has none | the same |
+| `strrep(x, times)`, and `width` (and `formatC`'s `digits`) in `format`, `formatC` and `encodeString`, when the bytes written for each string times the same count of strings exceed the same number | they make strings no argument holds, in buffers the heap limit does not count: `strrep("a", 2e9)` took 17 s and 2 GB, `encodeString("a", width = 2e9)` 10 s | the same |
 | `big.interval` or `small.interval` in `format`, `formatC` and `prettyNum` that is not a number from 1 to 100, and arguments `prettyNum` would pass on | `prettyNum` pastes the intervals into a regular expression, and passes `...` to `format()` behind the shim | |
 | a list longer than 1000, or with an element that is not an atomic vector or `NULL`, in `match`, `%in%`, `unique`, `duplicated`, `anyDuplicated` and the set functions | R hashes a list element that is not a vector by type and length alone, so distinct closures, calls or nested lists form one collision chain: `unique()` of 50,000 closures is 10^9 comparisons | `FUZZ_EVAL_MAX_HASHED_LIST` |
 
 The width and interval checks are guards: R functions with the closure's
 own formals, so that `width` is found whether it was passed by position,
-by name or by a partial name, that return the bytes the call can write.
+by name or by a partial name, that return the bytes the call can write for
+each string. A guard runs after the arguments have been measured.
 With those in place the slowest single calls found by hand
 (timing one input at a time against the instrumented R) are about a second under ASAN: `order()` or `sort.int()` of
 150,000 strings (0.45 s), `match()` on a list of long character vectors
@@ -378,6 +381,17 @@ the session already uses, which is why the command starts without the
 default packages and checks that the limit took. Without it a testcase
 that builds a long call or pairlist allocates gigabytes where the harness
 gets an R error.
+
+Plain R is the first attempt, not the same program. Where a testcase
+behaves differently there, the differences to account for are those of
+the [base closures](#base-closures): a generic's name is its default
+method here (`rev(x)` is `rev.default(x)`, whatever `x` is), a result
+loses its class (`row(m, TRUE)` is a factor in R and an integer matrix
+here, which changes what later calls dispatch to), every supplied
+argument is forced, and a call the shim refuses is an error that R does
+not raise. Rewriting the testcase to match -- the default method by
+name, `unclass()` around a classed result -- usually closes the gap;
+failing that, replay the bytes in the instrumented harness.
 
 If it crashes plain R, that is the report. If the crash is inside
 `bccompile.c`, it is not an R bug but one in the carried `features/0001`,

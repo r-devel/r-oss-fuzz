@@ -452,23 +452,31 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     other), chartr (a range specification expands to millions of
  *     entries).  The nmath and character targets cover these.
  *
- * What is here still has three ways to run for longer than the size of
- * its arguments suggests, none of which polls, so eval_closure_enter
- * refuses them.  The shim passes it the arguments, which forces them
- * before the closure does; these closures all force theirs at once.
+ * What is here still has ways to run for longer than the size of its
+ * arguments suggests, none of which polls, so the shim refuses them.  It
+ * passes eval_closure_enter the arguments, which forces every one the
+ * caller supplied before the closure runs; base would leave one it does
+ * not use unevaluated (the branch ifelse() does not take), so a call can
+ * fail here that succeeds in R.
  *
+ *   - Shared lists.  x <- list(x, x), forty times, is forty small lists
+ *     and 2^40 paths, and everything that walks a list walks the paths.
+ *     Measuring the arguments stops after FUZZ_EVAL_MAX_STRING_WORK
+ *     elements, more than lists that share nothing can hold in the heap.
  *   - Strings.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
  *     500000-element vector both fit in the heap: nchar() of the one
  *     recycled over the other is 10^12 bytes.  The longest string in the
- *     arguments times the longest argument must be within
- *     FUZZ_EVAL_MAX_STRING_WORK.
+ *     arguments times the most strings an argument can become (its
+ *     elements, with those of a list's elements, and one for an element
+ *     that has none) must be within FUZZ_EVAL_MAX_STRING_WORK.
  *   - Widths.  strrep() and the width of format(), formatC() and
  *     encodeString() make strings that no argument holds, in buffers the
  *     heap limit does not count: strrep("a", 2e9) is 2 GB and 17 s.  For
  *     these the shim also calls a guard, a function with the closure's
  *     own formals so that the argument is found however it was passed,
- *     which returns the bytes the call can write; the same limit applies.
+ *     which returns the bytes the call can write for each string; times
+ *     the same count of strings, the same limit applies.
  *   - Patterns.  prettyNum(), and format() and formatC() through it,
  *     paste big.interval and small.interval into a regular expression.
  *     Their guards return Inf unless both are numbers from 1 to 100, and
@@ -487,25 +495,21 @@ static SEXP eval_run_init(const char *source, SEXP env)
 
 static const char eval_guard_strrep[] = R"(
 as.double(max(1L, nchar(x, "bytes", allowNA = TRUE), na.rm = TRUE)) *
-    max(0, as.double(times), na.rm = TRUE) *
-    max(length(x), length(times))
+    max(0, as.double(times), na.rm = TRUE)
 )";
 
 static const char eval_guard_encode[] = R"(
-max(0, abs(as.double(width)), na.rm = TRUE) *
-    length(unlist(x, use.names = FALSE))
+max(0, abs(as.double(width)), na.rm = TRUE)
 )";
 
 static const char eval_guard_format[] = R"(
 .intervals(big.interval, small.interval) +
-    max(0, abs(as.double(width)), na.rm = TRUE) *
-    length(unlist(x, use.names = FALSE))
+    max(0, abs(as.double(width)), na.rm = TRUE)
 )";
 
 static const char eval_guard_formatC[] = R"(
 .intervals(big.interval, small.interval) +
-    max(0, abs(as.double(width)), as.double(digits), na.rm = TRUE) *
-    length(unlist(x, use.names = FALSE))
+    max(0, abs(as.double(width)), as.double(digits), na.rm = TRUE)
 )";
 
 static const char eval_guard_prettyNum[] = R"(
@@ -606,47 +610,68 @@ static int eval_closure_hashable(SEXP x)
     return 1;
 }
 
-/* The number of elements x has, counting those of a list's elements in
- * place of the list, and the longest string among them in bytes. */
-static double eval_closure_measure(SEXP x, int *longest)
+typedef struct {
+    double walked;  /* strings and list elements looked at so far */
+    int longest;    /* bytes in the longest string among them */
+} eval_measure_t;
+
+/* The most strings x can become: its elements, with those of a list's
+ * elements in place of the list's, and one for an element with none. */
+static double eval_closure_measure(SEXP x, eval_measure_t *measure)
 {
-    if (TYPEOF(x) == STRSXP) {
-        for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
-            if (LENGTH(STRING_ELT(x, i)) > *longest)
-                *longest = LENGTH(STRING_ELT(x, i));
-        }
-    }
-    if (TYPEOF(x) != VECSXP && TYPEOF(x) != EXPRSXP)
+    int list = TYPEOF(x) == VECSXP || TYPEOF(x) == EXPRSXP;
+    if (!list && TYPEOF(x) != STRSXP)
         return (double)Rf_xlength(x);
 
+    measure->walked += (double)XLENGTH(x);
+    if (measure->walked > FUZZ_EVAL_MAX_STRING_WORK)
+        Rf_error("arguments too large for the eval target");
+
+    if (!list) {
+        for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
+            if (LENGTH(STRING_ELT(x, i)) > measure->longest)
+                measure->longest = LENGTH(STRING_ELT(x, i));
+        }
+        return (double)XLENGTH(x);
+    }
+
     double count = 0;
-    for (R_xlen_t i = 0; i < XLENGTH(x); i++)
-        count += eval_closure_measure(VECTOR_ELT(x, i), longest);
+    for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
+        double elements = eval_closure_measure(VECTOR_ELT(x, i), measure);
+        count += elements > 1 ? elements : 1;
+    }
     return count;
 }
 
 /* .Call entry points of the shims.  eval_closure_enter runs before the
- * base closure is called, with the closure's flags, the list of its
- * arguments and what its guard returned, or NULL. */
-static SEXP eval_closure_enter(SEXP flags, SEXP arguments, SEXP guarded)
+ * base closure is called, and before its guard, with the closure's flags
+ * and the list of its arguments; it returns the most strings one of them
+ * can become.  eval_closure_width takes that and what the guard returned. */
+static SEXP eval_closure_enter(SEXP flags, SEXP arguments)
 {
     eval_poll_budget();
 
     double count = 0;
-    int longest = 0;
+    eval_measure_t measure = { 0, 0 };
     for (R_xlen_t i = 0; i < XLENGTH(arguments); i++) {
         SEXP argument = VECTOR_ELT(arguments, i);
         if ((INTEGER(flags)[0] & EVAL_CLOSURE_HASHED) && !eval_closure_hashable(argument))
             Rf_error("list argument not hashed in the eval target");
 
-        double elements = eval_closure_measure(argument, &longest);
+        double elements = eval_closure_measure(argument, &measure);
         if (elements > count)
             count = elements;
     }
-    if (count * longest > FUZZ_EVAL_MAX_STRING_WORK)
+    if (count * measure.longest > FUZZ_EVAL_MAX_STRING_WORK)
         Rf_error("strings too long for the eval target");
 
-    if (guarded != R_NilValue && !(Rf_asReal(guarded) <= FUZZ_EVAL_MAX_STRING_WORK))
+    return Rf_ScalarReal(count);
+}
+
+static SEXP eval_closure_width(SEXP count, SEXP width)
+{
+    double strings = Rf_asReal(count) > 1 ? Rf_asReal(count) : 1;
+    if (!(strings * Rf_asReal(width) <= FUZZ_EVAL_MAX_STRING_WORK))
         Rf_error("result too wide for the eval target");
 
     return R_NilValue;
@@ -709,6 +734,7 @@ static void eval_import_closures(SEXP frame)
     SEXP closures, check_fn, guard_fn, native, pointer;
     SEXP call_name = Rf_install(".call"), list_name = Rf_install(".list");
     SEXP enter_name = Rf_install(".enter"), leave_name = Rf_install(".leave");
+    SEXP width_name = Rf_install(".width");
     Rf_protect(closures = R_NewEnv(R_EmptyEnv, TRUE, 197));
     Rf_protect(check_fn = eval_run_init(eval_closure_check_source, R_BaseEnv));
     Rf_protect(guard_fn = eval_run_init(eval_closure_guard_source, R_BaseEnv));
@@ -724,7 +750,11 @@ static void eval_import_closures(SEXP frame)
                                              native,
                                              R_NilValue));
     Rf_defineVar(leave_name, pointer, closures);
-    Rf_unprotect(2);
+    Rf_protect(pointer = R_MakeExternalPtrFn((DL_FUNC)(void (*)(void))eval_closure_width,
+                                             native,
+                                             R_NilValue));
+    Rf_defineVar(width_name, pointer, closures);
+    Rf_unprotect(3);
 
     for (size_t i = 0; i < n; i++) {
         const eval_closure_t *entry = &eval_closures[i];
@@ -740,38 +770,40 @@ static void eval_import_closures(SEXP frame)
         }
         Rf_defineVar(name, fn, closures);
 
-        SEXP guarded = R_NilValue;
-        if (entry->guard != NULL) {
-            char guard_name[64];
-            snprintf(guard_name, sizeof(guard_name), ".guard.%s", entry->name);
-
-            SEXP source, build;
-            Rf_protect(source = Rf_mkString(entry->guard));
-            Rf_protect(build = Rf_lang3(guard_fn, fn, source));
-            Rf_defineVar(Rf_install(guard_name), Rf_eval(build, R_BaseEnv), closures);
-            Rf_unprotect(2);
-            guarded = Rf_lang2(Rf_install(guard_name), R_DotsSymbol);
-        }
-        Rf_protect(guarded);
-
-        /* .call(.leave,
-         *       .call(.enter, FLAGS, .list(...), NULL or .guard.NAME(...)),
-         *       NAME(...)) */
+        /* .call(.leave, ENTERED, NAME(...)), where ENTERED is
+         * .call(.enter, FLAGS, .list(...)), or with a guard
+         * .call(.width, .call(.enter, FLAGS, .list(...)), .guard.NAME(...)):
+         * arguments are evaluated in order, so the guard runs on
+         * arguments that have been measured. */
         SEXP formals, flags, arguments, entered, called, body, shim;
         Rf_protect(formals = Rf_cons(R_MissingArg, R_NilValue));
         SET_TAG(formals, R_DotsSymbol);
         Rf_protect(flags = Rf_ScalarInteger(entry->flags));
         Rf_protect(arguments = Rf_lang2(list_name, R_DotsSymbol));
-        Rf_protect(entered = Rf_lang5(call_name,
-                                      enter_name,
-                                      flags,
-                                      arguments,
-                                      guarded));
+        Rf_protect(entered = Rf_lang4(call_name, enter_name, flags, arguments));
+
+        if (entry->guard != NULL) {
+            char guard_name[64];
+            snprintf(guard_name, sizeof(guard_name), ".guard.%s", entry->name);
+            SEXP guard_symbol = Rf_install(guard_name);
+
+            SEXP source, build, guard, width;
+            Rf_protect(source = Rf_mkString(entry->guard));
+            Rf_protect(build = Rf_lang3(guard_fn, fn, source));
+            Rf_protect(guard = Rf_eval(build, R_BaseEnv));
+            Rf_defineVar(guard_symbol, guard, closures);
+
+            Rf_protect(width = Rf_lang2(guard_symbol, R_DotsSymbol));
+            entered = Rf_lang4(call_name, width_name, entered, width);
+            Rf_unprotect(5);
+            Rf_protect(entered);
+        }
+
         Rf_protect(called = Rf_lang2(name, R_DotsSymbol));
         Rf_protect(body = Rf_lang4(call_name, leave_name, entered, called));
         Rf_protect(shim = R_mkClosure(formals, body, closures));
         Rf_defineVar(name, shim, frame);
-        Rf_unprotect(10);
+        Rf_unprotect(9);
     }
 
     R_LockEnvironment(closures, TRUE);

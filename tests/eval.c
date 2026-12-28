@@ -23,9 +23,10 @@ static void check_source(void *data)
             fprintf(stderr, "R said: %s", R_curErrorBuf());
         abort();
     }
-    if (!error) {
-        assert(XLENGTH(result) == 1);
-        assert(Rf_asReal(result) == check->expected);
+    if (!error && (Rf_xlength(result) != 1 || Rf_asReal(result) != check->expected)) {
+        fprintf(stderr, "expected %g for: %s\n", check->expected, check->source);
+        Rf_PrintValue(result);
+        abort();
     }
     Rf_unprotect(1);
 }
@@ -343,6 +344,48 @@ static void leave_with_long_sequence(void *unused)
     Rf_unprotect(1);
 }
 
+/* An input that ends as an R error whose message contains this. */
+static void check_error(const char *source, const char *message)
+{
+    check(source, 1, 0);
+    if (strstr(R_curErrorBuf(), message) == NULL) {
+        fprintf(stderr, "expected \"%s\" for: %s\nR said: %s", message, source, R_curErrorBuf());
+        abort();
+    }
+}
+
+/* Whether the start-up check would refuse to bind this base closure. */
+static int closure_dispatches(const char *source)
+{
+    SEXP check_fn, fn, call;
+    Rf_protect(check_fn = eval_run_init(eval_closure_check_source, R_BaseEnv));
+    Rf_protect(fn = R_ParseEvalString(source, R_BaseEnv));
+    assert(TYPEOF(fn) == CLOSXP);
+    Rf_protect(call = Rf_lang2(check_fn, fn));
+    int dispatches = Rf_asLogical(Rf_eval(call, R_BaseEnv));
+    Rf_unprotect(3);
+    return dispatches;
+}
+
+static void poll_nothing(void)
+{
+}
+
+/* One call of a shim and nothing else that polls, with the budget and the
+ * CPU clock as given. */
+static void call_one_shim(void *data)
+{
+    SEXP env;
+    Rf_protect(env = R_NewEnv(eval_wrappers, TRUE, 29));
+    eval_cpu_start = clock();
+    if (*(int *)data < 0)
+        eval_cpu_start -= (clock_t)((FUZZ_EVAL_CPU_LIMIT + 1) * CLOCKS_PER_SEC);
+    eval_budget = *(int *)data < 0 ? FUZZ_EVAL_BUDGET : *(int *)data;
+
+    R_ParseEvalString("typeof(1)", env);
+    Rf_unprotect(1);
+}
+
 /* Tier 3: base closures behind shims. */
 static void check_closures(void)
 {
@@ -403,17 +446,43 @@ static void check_closures(void)
     check("strrep(times = 2000000000, 'a')", 1, 0);
     check("x <- rep_len('a', 100000); strrep(x, 1000)", 1, 0);
     check("nchar(strrep('ab', 1000L))", 0, 2000);
-    check("encodeString('a', width = 2000000000)", 1, 0);
-    check("encodeString('a', 2000000000)", 1, 0);
-    check("format('a', width = 2000000000)", 1, 0);
-    check("format('a', wid = 2000000000)", 1, 0);
-    check("formatC('a', width = -2000000000)", 1, 0);
-    check("formatC(rep_len(1, 1000), 5000)", 1, 0);
+    const char *wide = "result too wide", *long_strings = "strings too long";
+    check_error("encodeString('a', width = 2000000000)", wide);
+    check_error("encodeString('a', 2000000000)", wide);
+    check_error("encodeString('a', width = 4000001)", wide);
+    check("nchar(encodeString('a', width = 2000000))", 0, 2000000);
+    check_error("format('a', width = 2000000000)", wide);
+    check_error("format('a', wid = 2000000000)", wide);
+    check_error("formatC('a', width = -2000000000)", wide);
+    check_error("formatC(rep_len(1, 1000), 4001)", wide);
+    check_error("formatC(rep_len(1, 1000), 5, 4001)", wide);
+    check("nchar(formatC(rep_len(1, 100), width = 4000)[100])", 0, 4000);
     check("nchar(format('a', width = 1000L))", 0, 1000);
+    check_error("strrep('ab', 2000001)", wide);
+    check("nchar(strrep('ab', 1000000))", 0, 2000000);
     check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(s)", 0, 200000);
-    check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(rep_len(s, 100))", 1, 0);
-    check("s <- paste(rep_len('ab', 100000), collapse = ''); substring(s, 1:100, 9)", 1, 0);
-    check("s <- paste(rep_len('ab', 100000), collapse = ''); toupper(list(1:100, s))", 1, 0);
+    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(rep_len(s, 100))", long_strings);
+    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); substring(s, 1:100, 9)", long_strings);
+    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); toupper(list(1:100, s))", long_strings);
+
+    /* A list element with nothing in it is still a string to pad or to
+     * recycle over. */
+    check_error("encodeString(list(NULL), width = 2000000000)", wide);
+    check_error("format(list(NULL, character(0)), width = 2000001)", wide);
+    check_error("paste(vector('list', 10000L), strrep('a', 1000L))", long_strings);
+    check("length(paste(vector('list', 1000L), strrep('a', 1000L)))", 0, 1000);
+
+    /* Forty lists that share their elements are 2^40 paths. */
+    const char *large = "arguments too large";
+    check_error("x <- list(1); for (i in 1:40) x <- list(x, x); typeof(x)", large);
+    check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); unlist(x)", large);
+    check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); encodeString(x, width = 1)", large);
+    check_error("s <- as.character(1:1000); nchar(rep_len(list(s), 5000))", large);
+    check("x <- list(1); for (i in 1:10) x <- list(x, x); length(unlist(x))", 0, 1024);
+
+    /* Every argument the caller supplies is forced, used or not. */
+    check("ifelse(TRUE, 1, 2)", 0, 1);
+    check("ifelse(TRUE, 1, missing_name)", 1, 0);
     check("prettyNum(1234567, big.mark = ',') == '1,234,567'", 0, 1);
     check("format(1234567, big.mark = ',', big.interval = 2L) == '1,23,45,67'", 0, 1);
     check("prettyNum(1234567, big.mark = ',', big.interval = '1}(a|aa)*b|x{1')", 1, 0);
@@ -427,6 +496,31 @@ static void check_closures(void)
     check("duplicated(list(quote(x), quote(y)))", 1, 0);
     check("y <- vector('pairlist', 1e9)", 1, 0);
     assert(!R_ToplevelExec(leave_with_long_sequence, NULL));
+
+    /* The start-up check on what is bound: a generic and anything else
+     * that dispatches is refused, a default method is not. */
+    assert(closure_dispatches("rev") == TRUE);
+    assert(closure_dispatches("function(x) NextMethod()") == TRUE);
+    assert(closure_dispatches("function(x) standardGeneric('f')") == TRUE);
+    assert(closure_dispatches("rev.default") == FALSE);
+
+    /* Entering a shim is itself a poll: with the interpreter's own
+     * polling switched off, a call takes one unit of the budget, the
+     * last unit ends the input, and so does a CPU clock past the
+     * backstop with the whole budget left. */
+    void (*polled)(void) = R_PolledEvents;
+    R_PolledEvents = poll_nothing;
+    int budget = 2;
+    assert(R_ToplevelExec(call_one_shim, &budget));
+    assert(eval_budget == 1);
+    budget = 1;
+    assert(!R_ToplevelExec(call_one_shim, &budget));
+    assert(eval_budget == 0);
+    budget = -1;
+    assert(!R_ToplevelExec(call_one_shim, &budget));
+    assert(eval_budget == 0);
+    R_PolledEvents = polled;
+    check("typeof(1) == 'double'", 0, 1);
 
     /* Every call is charged to the budget and checked against the CPU
      * backstop, so a loop of calls that never polls still ends. */
