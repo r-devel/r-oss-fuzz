@@ -165,6 +165,7 @@ compiler's internals before fuzzing begins, so every input sees the same R.
 | input size | 8 KiB, valid UTF-8, no embedded NUL | harness, before parsing |
 | parsed tree | depth 64, 1024 nodes | post-parse walk (`eval_tree_within_budget`) |
 | vector heap | 8 MiB (`R_VSIZE` and `R_MAX_VSIZE`) | R's allocator; an ordinary R error |
+| nodes | 500,000 cons cells and small vectors, 28 MB (`mem.maxNSize()`) | R's allocator; an ordinary R error |
 | compilation | the input's budget and CPU backstop, like execution | the same hook; `eval_source` ends the input |
 | execution | 20000 interrupt checks per input | `R_PolledEvents` hook (`eval_poll_budget`) |
 | execution, backstop | 1 CPU second, checked at the same points | the same hook |
@@ -207,6 +208,18 @@ things bound it now.
 With all three, the worst inputs found so far (`repeat !x` over a 4 MB
 vector, `repeat as.character(x)` over 100k doubles) end in under half a
 second under ASAN.
+
+The vector heap counts the data of vectors and nothing else. Cons cells,
+which calls, pairlists and argument lists are made of, come from R's node
+heap, and one evaluation can ask for any number of them: assigning past
+the end of a call with `[[<-` allocates a cell for every position it
+skips, so `x <- quote(f(y)); x[[1e9]] <- 1` took 2 GB before libFuzzer's
+RSS limit ended the process (oss-fuzz 5006192374775808), where the same
+assignment into a list is refused by the vector heap. The harness
+therefore also sets R's node limit, to 500,000 nodes; base R with the
+compiler loaded holds under 100,000. R has no start-up setting for it, so
+`fuzz_target_init` calls `mem.maxNSize()` and stops if R does not accept
+the value.
 
 Running out of budget, or past the backstop, switches the check off and
 jumps to the top level, where `R_tryEvalSilent` stops it as it stops an
@@ -330,8 +343,15 @@ Every function the input can call is a base primitive, so the restricted
 environment is not needed to reproduce a crash: run the testcase with
 
 ```sh
-R_VSIZE=8Mb R_MAX_VSIZE=8Mb Rscript --vanilla testcase.R
+R_VSIZE=8Mb R_MAX_VSIZE=8Mb R_DEFAULT_PACKAGES=NULL Rscript --vanilla \
+    -e 'stopifnot(mem.maxNSize(500000) == 500000)' -e 'source("testcase.R")'
 ```
+
+The node limit has no environment variable, and R refuses one below what
+the session already uses, which is why the command starts without the
+default packages and checks that the limit took. Without it a testcase
+that builds a long call or pairlist allocates gigabytes where the harness
+gets an R error.
 
 If it crashes plain R, that is the report. If the crash is inside
 `bccompile.c`, it is not an R bug but one in the carried `features/0001`,

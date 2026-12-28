@@ -51,6 +51,16 @@
  * budget's unit of work is too coarse; see eval_poll_budget. */
 #define FUZZ_EVAL_CPU_LIMIT 1.0
 
+/* Cons cells and small vectors R may hold, base R's own included (under
+ * 100000 with the compiler loaded).  The vector heap does not count
+ * them, and one evaluation can ask for any number: `[[<-` past the end of
+ * a call or pairlist allocates a cell per skipped position, so
+ * `x <- quote(f(y)); x[[1e9]] <- 1` took 2 GB before libFuzzer's RSS limit
+ * ended the process (oss-fuzz 5006192374775808), where the same
+ * assignment into a list is refused by the vector heap.  At 56 bytes a
+ * node this is 28 MB. */
+#define FUZZ_EVAL_MAX_NODES 500000
+
 /*
  * GC stress.
  *
@@ -79,10 +89,10 @@
  * the window ends (after that it can be handed out again, and a use of
  * it is a use of the new object), but a large vector is not returned to
  * malloc, where ASAN would see a stale read of its data; so half the
- * stressed inputs run each way.  The window is a function of the input alone, so a testcase
- * replays with the window it was found with; which allocation the
- * window then starts at can still depend on what earlier inputs left in
- * the session (common.h), as any finding can.
+ * stressed inputs run each way.  The window is a function of the input
+ * alone, so a testcase replays with the window it was found with; which
+ * allocation the window then starts at can still depend on what earlier
+ * inputs left in the session (common.h), as any finding can.
  *
  * The window needs instrumentation/0010: gctorture() cannot end by
  * itself, and a C loop that allocates an element at a time would collect
@@ -694,6 +704,15 @@ int fuzz_target_init(int *argc, char ***argv)
     if (getenv("R_VSIZE") == NULL)
         setenv("R_VSIZE", FUZZ_R_MAX_VSIZE, 1);
     fuzz_init_r();
+
+    /* R has no start-up setting for this limit, and refuses one below the
+     * heap's current size instead of raising an error. */
+    char max_nodes[64];
+    snprintf(max_nodes, sizeof(max_nodes), "mem.maxNSize(%d)", FUZZ_EVAL_MAX_NODES);
+    if (Rf_asReal(eval_run_init(max_nodes, R_BaseEnv)) != FUZZ_EVAL_MAX_NODES) {
+        fprintf(stderr, "eval: the node limit was not accepted\n");
+        abort();
+    }
 
     eval_reset_builtins_fn = eval_run_init(eval_reset_builtins_source, R_BaseEnv);
     R_PreserveObject(eval_reset_builtins_fn);
