@@ -24,9 +24,10 @@ static void check_source(void *data)
             fprintf(stderr, "R said: %s", R_curErrorBuf());
         abort();
     }
-    if (!error) {
-        assert(XLENGTH(result) == 1);
-        assert(Rf_asReal(result) == check->expected);
+    if (!error && (Rf_xlength(result) != 1 || Rf_asReal(result) != check->expected)) {
+        fprintf(stderr, "expected %g for: %s\n", check->expected, check->source);
+        Rf_PrintValue(result);
+        abort();
     }
     Rf_unprotect(1);
 }
@@ -507,17 +508,22 @@ static void check_names_spelled(void)
 {
     size_t n_primitives = sizeof(eval_primitives) / sizeof(*eval_primitives);
     size_t n_wrappers = sizeof(eval_wrapper_table) / sizeof(*eval_wrapper_table);
+    size_t n_closures = sizeof(eval_closures) / sizeof(*eval_closures);
     char dictionary[PATH_MAX], seeds[PATH_MAX];
     snprintf(dictionary, sizeof(dictionary), "%s/dictionaries/eval.dict", check_repo);
     snprintf(seeds, sizeof(seeds), "%s/seeds/eval", check_repo);
 
     SEXP names, paths, fn, call, missing;
-    Rf_protect(names = Rf_allocVector(STRSXP, (R_xlen_t)(n_primitives + n_wrappers)));
+    Rf_protect(names = Rf_allocVector(STRSXP,
+                                      (R_xlen_t)(n_primitives + n_wrappers + n_closures)));
     for (size_t i = 0; i < n_primitives; i++)
         SET_STRING_ELT(names, (R_xlen_t)i, Rf_mkChar(eval_primitives[i]));
     for (size_t i = 0; i < n_wrappers; i++)
         SET_STRING_ELT(names, (R_xlen_t)(n_primitives + i),
                        Rf_mkChar(eval_wrapper_table[i].name));
+    for (size_t i = 0; i < n_closures; i++)
+        SET_STRING_ELT(names, (R_xlen_t)(n_primitives + n_wrappers + i),
+                       Rf_mkChar(eval_closures[i].name));
     Rf_protect(paths = Rf_allocVector(STRSXP, 2));
     SET_STRING_ELT(paths, 0, Rf_mkChar(dictionary));
     SET_STRING_ELT(paths, 1, Rf_mkChar(seeds));
@@ -589,11 +595,280 @@ static void check_seeds_run(void)
     Rf_unprotect(4);
 }
 
+static void leave_with_long_sequence(void *unused)
+{
+    (void)unused;
+    SEXP sequence;
+    Rf_protect(sequence = R_ParseEvalString("1:2000000", R_BaseEnv));
+    assert(ALTREP(sequence));
+    eval_closure_leave(R_NilValue, sequence);
+    Rf_unprotect(1);
+}
+
+/* An input that ends as an R error whose message contains this. */
+static void check_error(const char *source, const char *message)
+{
+    check(source, 1, 0);
+    if (strstr(R_curErrorBuf(), message) == NULL) {
+        fprintf(stderr, "expected \"%s\" for: %s\nR said: %s", message, source, R_curErrorBuf());
+        abort();
+    }
+}
+
+/* Whether the start-up check would refuse to bind this base closure. */
+static int closure_dispatches(const char *source)
+{
+    SEXP check_fn, fn, call;
+    Rf_protect(check_fn = eval_run_init(eval_closure_check_source, R_BaseEnv));
+    Rf_protect(fn = R_ParseEvalString(source, R_BaseEnv));
+    assert(TYPEOF(fn) == CLOSXP);
+    Rf_protect(call = Rf_lang2(check_fn, fn));
+    int dispatches = Rf_asLogical(Rf_eval(call, R_BaseEnv));
+    Rf_unprotect(3);
+    return dispatches;
+}
+
+static void poll_nothing(void)
+{
+}
+
+/* One call of a shim and nothing else that polls, with the budget and the
+ * CPU clock as given. */
+static void call_one_shim(void *data)
+{
+    SEXP env;
+    Rf_protect(env = R_NewEnv(eval_wrappers, TRUE, 29));
+    eval_cpu_start = clock();
+    if (*(int *)data < 0)
+        eval_cpu_start -= (clock_t)((FUZZ_EVAL_CPU_LIMIT + 1) * CLOCKS_PER_SEC);
+    eval_budget = *(int *)data < 0 ? FUZZ_EVAL_BUDGET : *(int *)data;
+
+    R_ParseEvalString("typeof(1)", env);
+    Rf_unprotect(1);
+}
+
+/* Tier 3: base closures behind shims. */
+static void check_closures(void)
+{
+    /* They are base R's own, argument matching and defaults included. */
+    check("sum(sort.int(c(3, 1, 2), dec = TRUE) * 1:3)", 0, 10);
+    check("order(c('b', 'a', 'c'), decreasing = TRUE)[1]", 0, 3);
+    check("sum(match(c(2, 9), c(5, 2), nomatch = 0L))", 0, 2);
+    check("length(unique(list(1, 'a', 1, NULL)))", 0, 3);
+    check("nchar(toString(1:3))", 0, 7);
+    check("x <- 'abcdef'; substr(x, 2L, 3L) <- 'ZZ'; x == 'aZZdef'", 0, 1);
+    check("m <- matrix(1:6, 2L); sum(dim(t(m)) * c(10, 1)) + sum(rowSums(m))", 0, 53);
+    check("f <- function(x) rev(x)[1]; f(1:3)", 0, 3);
+
+    /* A function the input defines under a method's name is not what
+     * base's code dispatches to, and one under a closure's name shadows
+     * the closure for the input alone. */
+    check("as.character.default <- function(x, ...) 'no'; substring(12345, 2L, 3L) == '23'", 0, 1);
+    check("length.default <- function(x) 99L; sum(lengths(list(1:3, 1)))", 0, 4);
+    check("sort.int <- function(x) 7; rev(order(3:1))[1] + sort.int(1)", 0, 8);
+    check("xtfrm.default <- function(x) 5; order(c(2, 1))[1]", 0, 2);
+
+    /* A classed result loses its class, so nothing dispatches on it. */
+    check("m <- matrix(1:4, 2L); f <- row(m, as.factor = TRUE); "
+          "is.null(attr(f, 'class')) + length(attr(f, 'levels'))", 0, 3);
+    check("m <- matrix(1:4, 2L); print.factor <- function(x) 9; "
+          "is.null(oldClass(col(m, TRUE)))", 0, 1);
+
+    /* Nothing they are given or return is a way out: no closure with
+     * another enclosure, no environment, nothing of the shim's. */
+    const char *blocked[] = {
+        "as.vector(list(quote(system('true'))), 'function')()",
+        "as.vector(list(quote(1)), 'function')", "as.vector(sum)", "unlist(sort.int)",
+        "vector('function', 1L)", "vector('environment', 1L)",
+        "as.vector(1, 'environment')", "as.vector(sort.int, 'list')",
+        "as.list(sort.int)", "as.pairlist(sort.int)", "sort.int[[1]]",
+        "unlist(list(sort.int))[[1]][[1]]", "as.vector(sort.int, 'expression')[[1]][[1]]",
+        ".external2(.enter, 0L)", ".call(.leave, NULL, 1)", ".leave", ".enter",
+        "rev.default(1:3)", "toString.default(1)",
+        "paste('a')", "paste0('a')", "sprintf('%d', 1L)", "format(1)", "formatC(1)",
+        "prettyNum(1)", "encodeString('a')", "strrep('a', 2L)",
+        "pmin(1, 2)", "pmax(1, 2)", "pmin.int(1, 2)", "pmax.int(1, 2)",
+        "lapply(1:3, sum)", "sapply(1:3, sum)", "do.call(sum, list(1))",
+        "Reduce(sum, 1:3)", "outer(1:2, 1:2)", "match.fun('sum')", "body(sum)",
+        "formals(sort.int)", "body(sort.int)", "rank(1:3)", "sample(3)",
+        "grepl('a', 'a')", "chartr('a', 'b', 'a')", "besselJ(1, 1)",
+        "zapsmall(1, 2L, function(x, ina) 1)",
+        "as.symbol('x')", "mean(1:3)", "tryCatch(1)", "Sys.time()",
+        "sort.int(1:3, method = 'radix', decreasing = environment())",
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(*blocked); i++)
+        check(blocked[i], 1, 0);
+    check("typeof(sort.int) == 'closure'", 0, 1);
+    check("f <- as.vector(list(quote(x)), 'list'); length(f)", 0, 1);
+
+    /* A function the input passed in comes back inside a list, still
+     * the input's own. */
+    check("g <- function(v) function() v; l <- rev(list(1, g(42))); l[[1]]()", 0, 42);
+
+    /* Work the size of the arguments does not bound: a long string is
+     * read again for each element it is recycled over. */
+    const char *long_strings = "strings too long", *large = "arguments too large";
+#define LONG_STRING "s <- rawToChar(rep_len(charToRaw('ab'), 200000L)); "
+    check(LONG_STRING "nchar(s)", 0, 200000);
+    check_error(LONG_STRING "substring(s, 1:100, 9)", long_strings);
+    check_error(LONG_STRING "substring(s, 1L, as.list(1:100))", long_strings);
+    check_error(LONG_STRING "startsWith(s, character(100))", long_strings);
+    check(LONG_STRING "nchar(toupper(list(1:100, s)))[2]", 0, 200000);
+    check("sum(nchar(substring('abcdef', 1:3, 3:5)))", 0, 9);
+
+    /* Each element takes a string from every argument. */
+#define THIRTY "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
+    check("x <- rep_len(" THIRTY ", 100000L); length(toupper(x))", 0, 100000);
+    check_error("x <- rep_len(" THIRTY ", 100000L); startsWith(x, 'a')", long_strings);
+    check("startsWith(c('ab', 'b'), 'a')[1]", 0, 1);
+#undef THIRTY
+
+    /* An element of a list is one string when the list is coerced, as
+     * long as all of it.  So is a symbol, as long as its name, and a
+     * function, as long as its formals and body; the names in a call
+     * or in formals are part of it. */
+    char named[2048], name[1001];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    check_error("substring(list(rep_len('a', 10000L)), 1L, 1:100000)", long_strings);
+    check("length(substring(list(rep_len('a', 100L)), 1L, 1:1000))", 0, 1000);
+    snprintf(named, sizeof(named), "x <- quote(%s); substring(list(x), 1L, 1:100000)", name);
+    check_error(named, long_strings);
+    snprintf(named, sizeof(named), "x <- quote(%s); substring(x, 1L, 1:100000)", name);
+    check_error(named, long_strings);
+    snprintf(named, sizeof(named), "f <- function(%s = 1) 1; substring(list(f), 1L, 1:100000)", name);
+    check_error(named, long_strings);
+    snprintf(named, sizeof(named), "x <- quote(g(%s = 1)); substring(list(x), 1L, 1:100000)", name);
+    check_error(named, long_strings);
+    check_error("f <- function(a = 'bcdefghijklmnopqrstuvwxyz', b = c(1, 2, 3, 4, 5, 6, 7, 8)) a; "
+                "substring(list(f), 1L, 1:100000)", long_strings);
+    check("substring(list(quote(abc)), 1L, 1:3)[3L] == 'abc'", 0, 1);
+    check("substring(list(quote(g(a = 1))), 1L, 8L) == 'g(a = 1)'", 0, 1);
+    check("f <- function(a) a; length(substring(list(f), 1L, 1:3))", 0, 3);
+
+    /* The arguments are measured written out in full.  Forty lists that
+     * share their elements are 2^40 paths, a vector can hold one string
+     * many times, and identical() compares every path and attribute. */
+    check_error(LONG_STRING "nchar(rep_len(s, 100))", large);
+#undef LONG_STRING
+    check_error("x <- double(200000); y <- double(200000); "
+                "for (i in 1:19) { x <- list(x, x); y <- list(y, y) }; identical(x, y)", large);
+    check_error("x <- list(1); for (i in 1:40) x <- list(x, x); "
+                "a <- 1; attr(a, 'k') <- x; b <- 1; attr(b, 'k') <- x; identical(a, b)", large);
+    check("a <- 1; attr(a, 'k') <- list(1, 'x'); b <- 1; attr(b, 'k') <- list(1, 'x'); identical(a, b)", 0, 1);
+    check("x <- double(200000); y <- double(200000); identical(list(x, x), list(y, y))", 0, 1);
+
+    /* An attribute's name is part of it. */
+    snprintf(named, sizeof(named), "x <- 1; attr(x, '%s') <- 2; typeof(rep(list(x), 5000L))", name);
+    check_error(named, large);
+    check("x <- 1; attr(x, 'k') <- 2; typeof(rep(list(x), 5000L)) == 'list'", 0, 1);
+
+    /* An environment can hold itself as an attribute; it is not walked. */
+    check("f <- function(x) UseMethod('f'); "
+          "f.default <- function(x) { e <- .GenericCallEnv; levels(e) <- list(e); typeof(e) }; "
+          "f(1) == 'environment'", 0, 1);
+    check("typeof(1) == 'double'", 0, 1);
+
+    /* Every object costs something, so that sharing ones with nothing in
+     * them but attributes is not free. */
+    check_error("x <- list(); for (i in 1:40) { y <- list(); attributes(y) <- list(a = x, b = x); x <- y }; "
+                "typeof(x)", large);
+    check("y <- list(); attributes(y) <- list(a = 1, b = 'x'); typeof(y) == 'list'", 0, 1);
+    check_error("rawToChar(raw(4000001))", large);
+    check_error("identical(raw(2000000), raw(2000000))", large);
+    check("identical(raw(1000000), raw(1000000))", 0, 1);
+    check_error("x <- list(1); for (i in 1:40) x <- list(x, x); typeof(x)", large);
+    check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); unlist(x)", large);
+    check_error("s <- as.character(1:1000); nchar(rep_len(list(s), 5000))", large);
+    check("x <- list(1); for (i in 1:10) x <- list(x, x); length(unlist(x))", 0, 1024);
+    check_error("x <- vector('list', 300000L); for (i in 1:3) x <- list(x, x); typeof(x)", large);
+    check("x <- vector('list', 300000L); typeof(list(x, x)) == 'list'", 0, 1);
+
+    /* Pairlists and calls are walked a cell at a time, within the same
+     * bound, and what is not data counts as one. */
+    check_error("x <- vector('pairlist', 100000L); for (i in 1:19) x <- list(x, x); typeof(x)", large);
+    check_error("x <- quote(f(1)); x[[100000]] <- 2; for (i in 1:19) x <- list(x, x); typeof(x)", large);
+    check("typeof(as.pairlist(list(1, 2))) == 'pairlist'", 0, 1);
+    check("length(as.vector(vector('pairlist', 100000L), 'list'))", 0, 100000);
+    check("typeof(sum) == 'builtin'", 0, 1);
+
+    /* An empty argument is the closure's to default, or to refuse. */
+    check("nrow(matrix(1:6, , 3L))", 0, 2);
+    check("length(character())", 0, 0);
+    check("substr('abc', , 2)", 1, 0);
+
+    /* Every argument the caller supplies is forced, used or not. */
+    check("ifelse(TRUE, 1, 2)", 0, 1);
+    check("ifelse(TRUE, 1, missing_name)", 1, 0);
+    const char *hashed[] = {
+        "match(%s, 1)", "match(1, %s)", "%s %%in%% 1", "1 %%in%% %s", "duplicated(%s)",
+        "unique(%s)", "anyDuplicated(%s)", "setdiff(%s, 1)", "setdiff(1, %s)",
+        "union(%s, 1)", "union(1, %s)", "intersect(%s, 1)", "intersect(1, %s)",
+        "is.element(%s, 1)", "is.element(1, %s)",
+    };
+    for (size_t i = 0; i < sizeof(hashed) / sizeof(*hashed); i++) {
+        char source[64], counted[80];
+        snprintf(source, sizeof(source), hashed[i], "list(list(1))");
+        check_error(source, "list argument not hashed");
+        snprintf(source, sizeof(source), hashed[i], "list(sum)");
+        check_error(source, "list argument not hashed");
+        snprintf(source, sizeof(source), hashed[i], "list(1, 'a')");
+        snprintf(counted, sizeof(counted), "length(%s) >= 0", source);
+        check(counted, 0, 1);
+    }
+    check_error("unique(expression(f()))", "list argument not hashed");
+    check("length(unique(expression(1, 'a', 1)))", 0, 2);
+    check("length(unique(as.list(1:1000)))", 0, 1000);
+    check("unique(as.list(1:1001))", 1, 0);
+    check("unique(list(sum, max))", 1, 0);
+    check("match(list(1), list(list(1)))", 1, 0);
+    check("duplicated(list(quote(x), quote(y)))", 1, 0);
+    check("y <- vector('pairlist', 1e9)", 1, 0);
+    assert(!R_ToplevelExec(leave_with_long_sequence, NULL));
+
+    /* The start-up check on what is bound: a generic and anything else
+     * that dispatches is refused, a default method is not. */
+    assert(closure_dispatches("rev") == TRUE);
+    assert(closure_dispatches("function(x) NextMethod()") == TRUE);
+    assert(closure_dispatches("function(x) standardGeneric('f')") == TRUE);
+    assert(closure_dispatches("rev.default") == FALSE);
+
+    /* Entering a shim is itself a poll: with the interpreter's own
+     * polling switched off, a call takes one unit of the budget, the
+     * last unit ends the input, and so does a CPU clock past the
+     * backstop with the whole budget left. */
+    void (*polled)(void) = R_PolledEvents;
+    R_PolledEvents = poll_nothing;
+    int budget = 2;
+    assert(R_ToplevelExec(call_one_shim, &budget));
+    assert(eval_budget == 1);
+    budget = 1;
+    assert(!R_ToplevelExec(call_one_shim, &budget));
+    assert(eval_budget == 0);
+    budget = -1;
+    assert(!R_ToplevelExec(call_one_shim, &budget));
+    assert(eval_budget == 0);
+    R_PolledEvents = polled;
+    check("typeof(1) == 'double'", 0, 1);
+
+    /* Every call is charged to the budget and checked against the CPU
+     * backstop, so a loop of calls that never polls still ends. */
+    for (int i = 0; i < 2; i++) {
+        check("x <- double(100000); repeat sort.int(x)", 1, 0);
+        check("s <- as.character(1:50000); repeat order(s, method = 'shell')", 1, 0);
+        check("f <- function(x) unique(x); x <- 1:1000; repeat f(x)", 1, 0);
+        check("x <- double(20000); repeat diff(x, differences = 3L)", 1, 0);
+        check("sum(diff(c(1, 4, 9, 16), differences = 2L))", 0, 4);
+        check("sum(sort.int(c(2, 1)))", 0, 3);
+    }
+}
+
 static void run_checks(void *unused)
 {
     (void)unused;
     check_names_spelled();
     check_seeds_run();
+    check_closures();
     check("1 + 2 * 3", 0, 7);
     check("f <- function(x, y = x + 1) y * 2; f(3)", 0, 8);
     check("f <- function(x, y) x; f(42, missing_name)", 0, 42);

@@ -33,6 +33,7 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <R_ext/eventloop.h>   /* R_PolledEvents */
+#include <R_ext/Rdynload.h>    /* DL_FUNC */
 
 #define FUZZ_MAX_INPUT 8192
 #define FUZZ_MAX_DEPTH 64
@@ -439,6 +440,448 @@ static SEXP eval_run_init(const char *source, SEXP env)
     return value;
 }
 
+/*
+ * Tier 3 (docs/eval.md): base closures.
+ *
+ * Most of base R's vector code is not behind a primitive but behind a
+ * closure that checks its arguments and calls .Internal: sort.int, order,
+ * unique, match, substr, nchar, toupper, matrix, cbind, unlist.
+ * Dedicated targets reach some of that C code, with one argument shape
+ * each, and some of it nothing else calls; here the input chooses the
+ * types, lengths and attributes of every argument.
+ *
+ * The input gets none of these closures itself.  Each name is bound to a
+ * shim, `function(...) .call(.leave, .external2(.enter, 0L), NAME(...))`,
+ * whose enclosure holds the base closures under their names, .Call,
+ * .External2 and the two entry points under names the input cannot spell
+ * into it, and nothing else, with the empty environment above it.  Like
+ * the wrappers
+ * above, a shim's body is names only, so one that got taken apart would
+ * give away nothing that can be called.  The base closure runs as it does
+ * in a session, in its own namespace, and what it calls from there is
+ * base R's own code; the shim is why that stays true of every path into
+ * it:
+ *
+ *   - A base closure that asks for its caller (parent.frame(), or a
+ *     function looked up by name from there) gets the shim's frame, which
+ *     leads to these closures and then to nothing, not to the input's
+ *     environment and not to a namespace.
+ *   - Entering charges the budget and checks the CPU backstop, so a loop
+ *     of calls that each sort a heap-sized vector ends one call after the
+ *     backstop, not when the interpreter next polls.
+ *   - Leaving refuses a result that is not data: as.vector(x, "function")
+ *     makes a closure of x whose enclosure is the global environment, and
+ *     calling that would run anything.  A function the input passes in
+ *     can come back inside a list, where it is still the input's own.
+ *   - Leaving removes a class attribute from the result (row() can return
+ *     a factor), so that internal dispatch stays out of reach as it does
+ *     for the rest of the allowlist, and refuses a long compact sequence,
+ *     which the `:` wrapper exists to keep out; none of these closures is
+ *     known to return one.
+ *
+ * What is not here, and why:
+ *
+ *   - Generics.  A closure that calls UseMethod() would hand the method
+ *     the base namespace as .GenericDefEnv, and the input can define the
+ *     method.  The default method is bound under the generic's name
+ *     instead (rev is rev.default); eval_closure_check refuses a closure
+ *     that dispatches.
+ *   - Anything that takes a function or the name of one (lapply, outer,
+ *     Reduce, do.call, tryCatch, and zapsmall for its mFUN), evaluates or
+ *     parses, reads options or the environment for more than formatting,
+ *     or touches files, connections, the clock or the random number
+ *     generator (rank and max.col break ties at random).
+ *   - Regular expressions, which the grep target covers and where a
+ *     pattern of the input's choosing is a timeout, not a finding.
+ *   - The functions that make strings: paste, paste0, sprintf, format,
+ *     formatC, prettyNum, encodeString, strrep.  What they write follows
+ *     from the values of their arguments (a width, a count, a mark
+ *     between every three digits, a separator between every two of five
+ *     hundred arguments) and not from their size, and R keeps one copy
+ *     of equal strings, so the heap does not bound it either: one
+ *     paste() call ran for 8 s.  Each would need a model of its own
+ *     cost; the format and sprintf targets cover two of them.
+ *   - pmin, pmax and their .int forms, the one family here that recycles
+ *     every one of hundreds of operands over the longest, and compares
+ *     them as strings if one is a string: 200000 empty strings against
+ *     400 integers ran for 25 s.
+ *   - Work that is not bounded by the size of the arguments and does not
+ *     poll: the Bessel functions and psigamma (linear in the order, for
+ *     every element), pmatch and charmatch (every string against every
+ *     other), chartr (a range specification expands to millions of
+ *     entries).  The nmath and character targets cover these.
+ *
+ * What is here still has ways to run for longer than the size of its
+ * arguments suggests, none of which polls, so the shim refuses them.
+ * eval_closure_enter is an .External2 routine, which gets the shim's
+ * frame, and looks at the arguments in its `...`: an empty one stays
+ * empty for the closure to default (matrix(x, , 3)), and every other one
+ * is forced before the closure runs.  Base would leave one it does not
+ * use unevaluated (the branch ifelse() does not take), so a call can
+ * fail here that succeeds in R.
+ *
+ *   - Shared parts.  x <- list(x, x), forty times, is forty small lists
+ *     and 2^40 paths, and what walks a list (unlist(), identical(), a
+ *     coercion) walks the paths; a character vector can hold one 4 MB
+ *     string a hundred thousand times; an attribute can hold either.  So
+ *     the arguments are measured written out in full: every element,
+ *     string byte, pairlist cell and attribute with its name, the name
+ *     of a symbol and the formals and body of a closure, a shared part once
+ *     for each path to it.  Every object costs one before anything in it
+ *     is looked at, so no path is walked for free, and the measuring
+ *     stops with an error at FUZZ_EVAL_MAX_STRING_WORK for all the
+ *     arguments of a call together.  Without sharing, the heap holds
+ *     that much only as bytes: raw vectors or strings of more than 4 MB
+ *     between them, identical(raw(2e6), raw(2e6)).  A number counts one
+ *     where deparsing it writes up to twenty bytes: the limit is for the
+ *     order of magnitude, not the byte.
+ *   - Recycling.  A string function is linear in its longest string for
+ *     each element it is recycled over, and one 4 MB string and a
+ *     500000-element vector both fit in the heap: substring() of the
+ *     one at each of the other's positions is 10^12 bytes.  For each
+ *     element of the longest argument a function reads at most one
+ *     string from each argument (`substr<-` takes one from x and one
+ *     from value), so the longest argument times the number of arguments
+ *     times the widest string must be within the same limit, where an
+ *     element of a list is as wide as all of it written out, since
+ *     coercing the list deparses that element into one string.
+ *   - Lists in the hash-based functions (EVAL_CLOSURE_HASHED).  R hashes
+ *     a list element that is not a vector by its type and length alone,
+ *     so a list of distinct closures, calls or nested lists is one long
+ *     collision chain, and unique() of 50000 closures is 10^9 comparisons.
+ *     A list longer than FUZZ_EVAL_MAX_HASHED_LIST, or with an element
+ *     that is not an atomic vector or NULL, is refused.
+ */
+#define EVAL_CLOSURE_HASHED 1
+#define FUZZ_EVAL_MAX_HASHED_LIST 1000
+#define FUZZ_EVAL_MAX_STRING_WORK 4000000
+
+typedef struct {
+    const char *name;   /* bound in eval_wrappers */
+    const char *base;   /* the closure in base, when its name differs */
+    int flags;
+} eval_closure_t;
+
+static const eval_closure_t eval_closures[] = {
+    /* Sorting, searching and sets. */
+    { "sort.int", NULL, 0 }, { "order", NULL, 0 }, { "sort.list", NULL, 0 },
+    { "rev", "rev.default", 0 }, { "is.unsorted", NULL, 0 },
+    { "which", NULL, 0 }, { "which.min", NULL, 0 }, { "which.max", NULL, 0 },
+    { "tabulate", NULL, 0 }, { "findInterval", NULL, 0 },
+    { "diff", "diff.default", 0 }, { "append", NULL, 0 }, { "replace", NULL, 0 },
+    /* range() and xtfrm() are primitives that hand over to these. */
+    { "range.default", NULL, 0 }, { "xtfrm.default", NULL, 0 },
+    { "make.unique", NULL, 0 }, { "make.names", NULL, 0 },
+    { "match", NULL, EVAL_CLOSURE_HASHED },
+    { "%in%", NULL, EVAL_CLOSURE_HASHED },
+    { "duplicated", "duplicated.default", EVAL_CLOSURE_HASHED },
+    { "unique", "unique.default", EVAL_CLOSURE_HASHED },
+    { "anyDuplicated", "anyDuplicated.default", EVAL_CLOSURE_HASHED },
+    { "setdiff", NULL, EVAL_CLOSURE_HASHED },
+    { "union", NULL, EVAL_CLOSURE_HASHED },
+    { "intersect", NULL, EVAL_CLOSURE_HASHED },
+    { "is.element", NULL, EVAL_CLOSURE_HASHED },
+    /* Strings, encodings and bits. */
+    { "nchar", NULL, 0 }, { "substr", NULL, 0 }, { "substr<-", NULL, 0 },
+    { "substring", NULL, 0 }, { "substring<-", NULL, 0 }, { "strtoi", NULL, 0 },
+    { "strtrim", NULL, 0 },
+    { "casefold", NULL, 0 },
+    { "toupper", NULL, 0 }, { "tolower", NULL, 0 },
+    { "startsWith", NULL, 0 }, { "endsWith", NULL, 0 },
+    { "intToUtf8", NULL, 0 }, { "utf8ToInt", NULL, 0 },
+    { "rawToChar", NULL, 0 }, { "charToRaw", NULL, 0 },
+    { "rawToBits", NULL, 0 }, { "intToBits", NULL, 0 }, { "packBits", NULL, 0 },
+    { "rawShift", NULL, 0 }, { "bitwAnd", NULL, 0 }, { "bitwOr", NULL, 0 },
+    { "bitwXor", NULL, 0 }, { "bitwNot", NULL, 0 },
+    { "bitwShiftL", NULL, 0 }, { "bitwShiftR", NULL, 0 },
+    { "validUTF8", NULL, 0 }, { "validEnc", NULL, 0 },
+    { "Encoding", NULL, 0 }, { "Encoding<-", NULL, 0 },
+    { "format.info", NULL, 0 }, { "toString", "toString.default", 0 },
+    /* Vectors, matrices and arrays. */
+    { "vector", NULL, 0 }, { "logical", NULL, 0 }, { "integer", NULL, 0 },
+    { "double", NULL, 0 }, { "numeric", NULL, 0 }, { "complex", NULL, 0 },
+    { "character", NULL, 0 }, { "raw", NULL, 0 },
+    { "rep_len", NULL, 0 }, { "rep.int", NULL, 0 },
+    { "as.vector", NULL, 0 }, { "is.vector", NULL, 0 },
+    { "as.list", "as.list.default", 0 }, { "as.pairlist", NULL, 0 },
+    { "unlist", NULL, 0 }, { "lengths", NULL, 0 }, { "identical", NULL, 0 },
+    { "typeof", NULL, 0 }, { "mode", NULL, 0 }, { "storage.mode", NULL, 0 },
+    { "matrix", NULL, 0 }, { "array", NULL, 0 },
+    { "t", "t.default", 0 }, { "aperm", "aperm.default", 0 },
+    { "cbind", NULL, 0 }, { "rbind", NULL, 0 }, { "drop", NULL, 0 },
+    { "row", NULL, 0 }, { "col", NULL, 0 },
+    { "nrow", NULL, 0 }, { "ncol", NULL, 0 },
+    { "NROW", NULL, 0 }, { "NCOL", NULL, 0 },
+    { "rowSums", NULL, 0 }, { "colSums", NULL, 0 },
+    { "rowMeans", NULL, 0 }, { "colMeans", NULL, 0 },
+    { "diag", NULL, 0 }, { "diag<-", NULL, 0 },
+    { "lower.tri", NULL, 0 }, { "upper.tri", NULL, 0 },
+    { "arrayInd", NULL, 0 }, { "slice.index", NULL, 0 },
+    { "ifelse", NULL, 0 }, { "isTRUE", NULL, 0 }, { "isFALSE", NULL, 0 },
+    { "xor", NULL, 0 },
+    /* Numbers. */
+    { "atan2", NULL, 0 }, { "beta", NULL, 0 }, { "lbeta", NULL, 0 },
+    { "choose", NULL, 0 }, { "lchoose", NULL, 0 },
+    { "factorial", NULL, 0 }, { "lfactorial", NULL, 0 },
+    { "polyroot", NULL, 0 }, { "pretty", "pretty.default", 0 },
+};
+
+/* Whether a hash-based closure can take this argument; see Tier 3. */
+static int eval_closure_hashable(SEXP x)
+{
+    if (TYPEOF(x) != VECSXP && TYPEOF(x) != EXPRSXP)
+        return 1;
+    if (XLENGTH(x) > FUZZ_EVAL_MAX_HASHED_LIST)
+        return 0;
+
+    for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
+        SEXP element = VECTOR_ELT(x, i);
+        if (element != R_NilValue && !Rf_isVectorAtomic(element))
+            return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    double written;  /* elements, string bytes and cells so far */
+    double widest;   /* bytes in the widest string an element can become */
+} eval_measure_t;
+
+static void eval_closure_charge(eval_measure_t *measure, double amount)
+{
+    measure->written += amount;
+    if (measure->written > FUZZ_EVAL_MAX_STRING_WORK)
+        Rf_error("arguments too large for the eval target");
+}
+
+static double eval_closure_measure(SEXP x, eval_measure_t *measure);
+
+/* An element of a list or pairlist: coerced to a string it is all of
+ * itself in one. */
+static void eval_closure_measure_element(SEXP x, eval_measure_t *measure)
+{
+    double written = measure->written;
+    eval_closure_measure(x, measure);
+
+    if (measure->written - written > measure->widest)
+        measure->widest = measure->written - written;
+}
+
+static SEXP eval_closure_measure_attribute(SEXP tag, SEXP value, void *data)
+{
+    eval_closure_charge(data, 1 + (double)LENGTH(PRINTNAME(tag)));
+    eval_closure_measure(value, data);
+    return NULL;
+}
+
+/* Charges x written out in full and returns its length; see Tier 3.
+ * Nothing here takes the length of what has not been charged: a
+ * pairlist's is a walk, and an environment's a count of its bindings.
+ * An environment is one object and nothing more.  It is the only thing
+ * here that can hold itself, as an attribute, and written out it is its
+ * address. */
+static double eval_closure_measure(SEXP x, eval_measure_t *measure)
+{
+    double length = 1;
+
+    eval_closure_charge(measure, 1);
+    if (x == R_NilValue)
+        return 0;
+
+    /* A list can be nested as deep as the budget lets a loop run. */
+    R_CheckStack();
+
+    switch (TYPEOF(x)) {
+    case ENVSXP:
+        return 1;
+
+    case SYMSXP:
+        length = (double)LENGTH(PRINTNAME(x));
+        eval_closure_charge(measure, length);
+        if (length > measure->widest)
+            measure->widest = length;
+        return 1;
+
+    case CLOSXP:
+        eval_closure_measure(R_ClosureFormals(x), measure);
+        eval_closure_measure(R_ClosureExpr(x), measure);
+        break;
+
+    case LGLSXP: case INTSXP: case REALSXP: case CPLXSXP: case RAWSXP:
+        length = (double)XLENGTH(x);
+        eval_closure_charge(measure, length);
+        break;
+
+    case STRSXP:
+        length = (double)XLENGTH(x);
+        eval_closure_charge(measure, length);
+        for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
+            int bytes = LENGTH(STRING_ELT(x, i));
+            eval_closure_charge(measure, bytes);
+            if (bytes > measure->widest)
+                measure->widest = bytes;
+        }
+        break;
+
+    case VECSXP: case EXPRSXP:
+        length = (double)XLENGTH(x);
+        eval_closure_charge(measure, length);
+        for (R_xlen_t i = 0; i < XLENGTH(x); i++)
+            eval_closure_measure_element(VECTOR_ELT(x, i), measure);
+        break;
+
+    case LISTSXP: case LANGSXP:
+        length = 0;
+        for (SEXP cell = x;
+             TYPEOF(cell) == LISTSXP || TYPEOF(cell) == LANGSXP;
+             cell = CDR(cell)) {
+            length++;
+            eval_closure_charge(measure, 1);
+            if (TAG(cell) != R_NilValue)
+                eval_closure_charge(measure, (double)LENGTH(PRINTNAME(TAG(cell))));
+            eval_closure_measure_element(CAR(cell), measure);
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    if (ANY_ATTRIB(x))
+        R_mapAttrib(x, eval_closure_measure_attribute, measure);
+    return length;
+}
+
+/* Entry points of the shims.  eval_closure_enter runs before the base
+ * closure is called, with the closure's flags, and looks at the
+ * arguments in the `...` of the shim's frame. */
+static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
+{
+    (void)call;
+    (void)op;
+    int flags = INTEGER(CADR(args))[0];
+
+    eval_poll_budget();
+
+    /* With no arguments `...` is bound to the missing argument, which
+     * R_getVarEx reports as an error.  Only the first cell of the list
+     * it is otherwise bound to has the type DOTSXP. */
+    SEXP dots = R_NilValue;
+    if (R_DotsLength(frame) > 0)
+        dots = R_getVarEx(R_DotsSymbol, frame, FALSE, R_NilValue);
+
+    double longest = 0, arguments = 0;
+    eval_measure_t measure = { 0, 0 };
+    for (; dots != R_NilValue; dots = CDR(dots)) {
+        SEXP argument = CAR(dots);
+        if (argument == R_MissingArg)
+            continue;
+        if (TYPEOF(argument) == PROMSXP)
+            argument = Rf_eval(argument, frame);
+
+        if ((flags & EVAL_CLOSURE_HASHED) && !eval_closure_hashable(argument))
+            Rf_error("list argument not hashed in the eval target");
+
+        double length = eval_closure_measure(argument, &measure);
+        if (length > longest)
+            longest = length;
+        arguments++;
+    }
+    if (longest * arguments * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
+        Rf_error("strings too long for the eval target");
+
+    return R_NilValue;
+}
+
+static SEXP eval_closure_leave(SEXP entered, SEXP value)
+{
+    (void)entered;
+
+    switch (TYPEOF(value)) {
+    case NILSXP: case SYMSXP: case LISTSXP: case LANGSXP:
+    case LGLSXP: case INTSXP: case REALSXP: case CPLXSXP:
+    case STRSXP: case RAWSXP: case VECSXP: case EXPRSXP:
+        break;
+    default:
+        Rf_error("result of this type not available in the eval target");
+    }
+
+    if (ALTREP(value) && Rf_xlength(value) > 1000000)
+        Rf_error("sequence too long for the eval target");
+
+    if (Rf_isObject(value)) {
+        if (!Rf_isVector(value))
+            Rf_error("classed result not available in the eval target");
+        Rf_protect(value = Rf_shallow_duplicate(value));
+        Rf_setAttrib(value, R_ClassSymbol, R_NilValue);
+        Rf_unprotect(1);
+    }
+    return value;
+}
+
+/* A closure that dispatches would give the input's method the base
+ * namespace; see Tier 3. */
+static const char eval_closure_check_source[] = R"(
+function(f) {
+    any(c("UseMethod", "NextMethod", "standardGeneric") %in% all.names(body(f)))
+}
+)";
+
+/* Bind a shim for each of eval_closures in frame. */
+static void eval_import_closures(SEXP frame)
+{
+    size_t n = sizeof(eval_closures) / sizeof(*eval_closures);
+    SEXP closures, check_fn, native, pointer;
+    SEXP call_name = Rf_install(".call"), external_name = Rf_install(".external2");
+    SEXP enter_name = Rf_install(".enter"), leave_name = Rf_install(".leave");
+    Rf_protect(closures = R_NewEnv(R_EmptyEnv, TRUE, 197));
+    Rf_protect(check_fn = eval_run_init(eval_closure_check_source, R_BaseEnv));
+
+    native = Rf_install("native symbol");
+    Rf_defineVar(call_name, eval_primitive(".Call"), closures);
+    Rf_defineVar(external_name, eval_primitive(".External2"), closures);
+    Rf_protect(pointer = R_MakeExternalPtrFn((DL_FUNC)(void (*)(void))eval_closure_enter,
+                                             native,
+                                             R_NilValue));
+    Rf_defineVar(enter_name, pointer, closures);
+    Rf_protect(pointer = R_MakeExternalPtrFn((DL_FUNC)(void (*)(void))eval_closure_leave,
+                                             native,
+                                             R_NilValue));
+    Rf_defineVar(leave_name, pointer, closures);
+    Rf_unprotect(2);
+
+    for (size_t i = 0; i < n; i++) {
+        const eval_closure_t *entry = &eval_closures[i];
+        const char *base = entry->base != NULL ? entry->base : entry->name;
+        SEXP name = Rf_install(entry->name);
+
+        SEXP fn, check;
+        Rf_protect(fn = Rf_findFun(Rf_install(base), R_BaseEnv));
+        Rf_protect(check = Rf_lang2(check_fn, fn));
+        if (TYPEOF(fn) != CLOSXP || Rf_asLogical(Rf_eval(check, R_BaseEnv)) != FALSE) {
+            fprintf(stderr, "eval: %s is not a closure that does not dispatch\n", base);
+            abort();
+        }
+        Rf_defineVar(name, fn, closures);
+
+        /* .call(.leave, .external2(.enter, FLAGS), NAME(...)) */
+        SEXP formals, flags, entered, called, body, shim;
+        Rf_protect(formals = Rf_cons(R_MissingArg, R_NilValue));
+        SET_TAG(formals, R_DotsSymbol);
+        Rf_protect(flags = Rf_ScalarInteger(entry->flags));
+        Rf_protect(entered = Rf_lang3(external_name, enter_name, flags));
+
+        Rf_protect(called = Rf_lang2(name, R_DotsSymbol));
+        Rf_protect(body = Rf_lang4(call_name, leave_name, entered, called));
+        Rf_protect(shim = R_mkClosure(formals, body, closures));
+        Rf_defineVar(name, shim, frame);
+        Rf_unprotect(8);
+    }
+
+    R_LockEnvironment(closures, TRUE);
+    Rf_unprotect(2);
+}
+
 static int eval_valid_utf8(const uint8_t *data, size_t size)
 {
     size_t i = 0;
@@ -744,6 +1187,7 @@ int fuzz_target_init(int *argc, char ***argv)
         Rf_unprotect(1);
     }
     Rf_unprotect(1);
+    eval_import_closures(eval_wrappers);
     R_LockEnvironment(eval_wrappers, TRUE);
 
     eval_compile_fn = eval_run_init(eval_compiler_setup, R_BaseEnv);

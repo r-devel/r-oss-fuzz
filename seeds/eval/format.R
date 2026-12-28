@@ -1,0 +1,5 @@
+x <- c(1234.5678, NA, -0.000012, 1e10, Inf)
+i <- format.info(x[c(1, 3)], digits = 4L, nsmall = 1L)
+j <- c(format.info(c(TRUE, NA)), format.info(1+2i, digits = 2L), format.info(c("a", "bbb")))
+t <- c(toString(1:5), toString(c("x", "y", "zzzzzz"), width = 8L), toString(list(1:3, "z", NULL)))
+list(i, j, t)
