@@ -470,6 +470,22 @@ static void check_closures(void)
     check_error("paste0(list(rep_len('a', 10000L)), character(100000L))", long_strings);
     check("length(paste0(list(rep_len('a', 100L)), character(1000L)))", 0, 1000);
 
+    /* Each result takes a string from every argument, and from the
+     * separator between each two. */
+    check_error("paste(character(1000L), 'a', 'a', 'a', 'a', sep = strrep('x', 1000L))", long_strings);
+    check("length(paste(character(1000L), 'a', sep = strrep('x', 1000L)))", 0, 1000);
+    check("paste('a', 'b', 'c', sep = '-') == 'a-b-c'", 0, 1);
+
+    /* The names in a call or a function's formals are part of it. */
+    char named[2048], name[1001];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(named, sizeof(named), "f <- function(%s = 1) 1; paste0(list(f), character(100000L))", name);
+    check_error(named, long_strings);
+    snprintf(named, sizeof(named), "x <- quote(g(%s = 1)); paste0(list(x), character(100000L))", name);
+    check_error(named, long_strings);
+    check("paste0(list(quote(g(a = 1))), character(3L))[3L] == 'g(a = 1)'", 0, 1);
+
     /* So is a symbol, as long as its name, and a function, as long as
      * its formals and body. */
     check_error("x <- call(strrep('a', 1000L))[[1L]]; paste0(list(x), character(100000L))", long_strings);

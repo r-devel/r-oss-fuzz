@@ -467,21 +467,26 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     coercion) walks the paths; a character vector can hold one 4 MB
  *     string a hundred thousand times; an attribute can hold either.  So
  *     the arguments are measured written out in full: every element,
- *     string byte, pairlist cell and attribute, the name of a symbol and
- *     the formals and body of a closure, a shared part once for each
- *     path to it.  Every object costs one before anything in it is
- *     looked at, so no path is walked for free, and the measuring stops
- *     with an error at FUZZ_EVAL_MAX_STRING_WORK, which without sharing
- *     only a raw vector longer than that reaches.  A number counts one
- *     where deparsing it writes up to twenty bytes: the limit is for the
- *     order of magnitude, not the byte.
+ *     string byte, pairlist cell with its tag and attribute, the name of
+ *     a symbol and the formals and body of a closure, a shared part once
+ *     for each path to it.  Every object costs one before anything in it
+ *     is looked at, so no path is walked for free, and the measuring
+ *     stops with an error at FUZZ_EVAL_MAX_STRING_WORK, which without
+ *     sharing only a raw vector longer than that reaches.  A number
+ *     counts one where deparsing it writes up to twenty bytes: the limit
+ *     is for the order of magnitude, not the byte.
  *   - Recycling.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
  *     500000-element vector both fit in the heap: nchar() of the one
- *     recycled over the other is 10^12 bytes.  The longest argument
- *     times the widest string must be within the same limit, where an
- *     element of a list is as wide as all of it written out, since
- *     coercing the list deparses that element into one string.
+ *     recycled over the other is 10^12 bytes.  For each element of the
+ *     longest argument a function reads at most one string from each
+ *     argument, and paste() writes its separator between each two, into
+ *     results that are not bounded by the heap when they are all the
+ *     same string, which R keeps once.  So the longest argument times
+ *     the number of arguments times the widest string must be within
+ *     the same limit, where an element of a list is as wide as all of
+ *     it written out, since coercing the list deparses that element
+ *     into one string.
  *   - Widths.  strrep() and the width of format(), formatC() and
  *     encodeString() make strings that no argument holds, in buffers the
  *     heap limit does not count: strrep("a", 2e9) is 2 GB and 17 s.  For
@@ -717,6 +722,8 @@ static double eval_closure_measure(SEXP x, eval_measure_t *measure)
              cell = CDR(cell)) {
             length++;
             eval_closure_charge(measure, 1);
+            if (TAG(cell) != R_NilValue)
+                eval_closure_charge(measure, (double)LENGTH(PRINTNAME(TAG(cell))));
             eval_closure_measure_element(CAR(cell), measure);
         }
         break;
@@ -755,7 +762,7 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
     if (R_DotsLength(frame) > 0)
         dots = R_getVarEx(R_DotsSymbol, frame, FALSE, R_NilValue);
 
-    double longest = 0;
+    double longest = 0, arguments = 0;
     eval_measure_t measure = { 0, 0, 0 };
     for (; dots != R_NilValue; dots = CDR(dots)) {
         SEXP argument = CAR(dots);
@@ -770,8 +777,9 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
         double length = eval_closure_measure(argument, &measure);
         if (length > longest)
             longest = length;
+        arguments++;
     }
-    if (longest * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
+    if (longest * arguments * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
         Rf_error("strings too long for the eval target");
 
     return Rf_ScalarReal(measure.elements);
