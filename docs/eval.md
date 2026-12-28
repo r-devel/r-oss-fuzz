@@ -262,6 +262,56 @@ budget lets an input build; on the 8 MiB main-thread stack those were
 the first crashes the fuzzer found, and ones plain R also reports as
 "segfault from C stack overflow".
 
+## GC stress
+
+The commonest memory bug in R's C code is an object that is not
+`PROTECT`ed across an allocation. Nothing goes wrong unless a garbage
+collection runs at exactly that allocation, and in an input that lives for
+a millisecond almost none do, so the fuzzer can execute the faulty line a
+million times and never see it fail. One input in 64 therefore runs under
+GC stress: a collection is forced at every allocation, for a window of 8
+allocations. An object the collector frees while C code still holds it is
+then caught at its next use, a large vector by ASAN and a node by the
+strict-barrier accessor checks, which
+[`instrumentation/0002`](../instrumentation/0002-memory-fill-freed-node-payloads.patch)
+and
+[`0003`](../instrumentation/0003-memory-abort-on-freed-object-access.patch)
+turn into a crash.
+
+Everything about the window is a function of the input's bytes, so a
+finding reproduces from its testcase. A hash of them decides whether the
+input is stressed, which allocation the window starts at (between the
+first and the 131072nd, small starts as likely as large ones, so that the
+parser and the compiler are not all a window ever covers), and whether
+freed nodes are held back until the window ends instead of being handed
+out again. Held back, a stale node is recognised however late it is used,
+but a large vector then stays allocated, where ASAN cannot see a stale
+read of its data; half the stressed inputs run each way.
+
+The window is short, and the stressed inputs few, because a forced
+collection is expensive: the strict-barrier build makes every collection a
+full one, about 12 ms under ASAN, which is ten ordinary executions. Over
+one fixed corpus, one input in 32 with a window of 500 halved the target's
+throughput (200 s to 396 s for 3010 inputs), one in 16 with a window of 32
+still made it 1.8 times slower, and one in 64 with a window of 8 makes it
+1.04 times slower (200 s to 208 s for 4237 inputs). None of the three
+five-minute runs found anything, so what the stress buys is not yet known;
+a target of its own, stressed on every input, would not slow this one down
+and is the alternative if it proves worth more. The window also has to end
+by itself: `gctorture()` stays on
+until R code switches it off, and a C loop that allocates an element at a
+time (`as.character()` of a long vector) would collect at every one, for
+minutes.
+[`instrumentation/0010`](../instrumentation/0010-memory-gc-torture-window.patch)
+adds the bounded form. The harness looks the function up at start-up and
+says on stderr whether it found it; without the patch every input runs
+unstressed.
+
+A finding made under stress carries the collector in its stack or an
+"unprotected object" message before it. To reproduce one outside the
+harness, run the testcase under `gctorture(TRUE)`, which collects at
+every allocation of the whole input, not only the window's.
+
 ## Reproducing a finding
 
 Every function the input can call is a base primitive, so the restricted

@@ -200,6 +200,114 @@ static void check_budget_past_handlers(const char *source, int past_cpu_limit)
     assert(eval_budget == 0);
 }
 
+/* An input made of source and a trailing comment, which the input's hash
+ * puts under GC stress with a window that starts at its first allocation
+ * and holds freed nodes back, or not. */
+static size_t stressed_input(const char *source, int inhibit, char *buffer, size_t size)
+{
+    for (unsigned i = 0; i < 1000000; i++) {
+        int wait, input_inhibit;
+        size_t n = (size_t)snprintf(buffer, size, "%s #%u", source, i);
+        assert(n < size);
+        if (eval_gc_stress_window((const uint8_t *)buffer, n, &wait, &input_inhibit) &&
+            wait == 1 && input_inhibit == inhibit)
+            return n;
+    }
+    abort();
+}
+
+/* Whether GC torture is on, read the way gctorture2() reports it. */
+static int gc_torture_gap(void)
+{
+    return Rf_asInteger(R_ParseEvalString(
+        "local({ old <- gctorture2(0L); gctorture2(old); old })", R_BaseEnv));
+}
+
+/* What GC stress is for: an object that C code does not protect across an
+ * allocation.  Inside a window the allocation collects it, and the read
+ * that follows ends the process (instrumentation/0003); so this runs in a
+ * child, which must not return. */
+static void use_unprotected_object(int inhibit)
+{
+    eval_gc_torture_window(1, FUZZ_EVAL_GC_STRESS_COLLECTIONS, inhibit);
+
+    /* A vector, not a second cell: without inhibit the freed cell would
+     * be the next one handed out, and the read would be of a live node. */
+    SEXP unprotected = Rf_cons(R_NilValue, R_NilValue);
+    Rf_allocVector(REALSXP, 4);
+    CAR(unprotected);
+}
+
+static void check_gc_stress(void)
+{
+    if (eval_gc_torture_window == NULL) {
+        puts("eval harness GC stress checks skipped: no R_gc_torture_window");
+        return;
+    }
+
+    /* The selection is a fraction of all inputs, the same every time. */
+    int stressed = 0;
+    for (unsigned i = 0; i < 32000; i++) {
+        char source[32];
+        int wait, inhibit, again_wait, again_inhibit;
+        size_t n = (size_t)snprintf(source, sizeof(source), "x <- %u", i);
+        if (!eval_gc_stress_window((const uint8_t *)source, n, &wait, &inhibit))
+            continue;
+        stressed++;
+        assert(wait >= 1 && wait <= 1 << FUZZ_EVAL_GC_STRESS_START_BITS);
+        assert(eval_gc_stress_window((const uint8_t *)source, n, &again_wait, &again_inhibit));
+        assert(wait == again_wait && inhibit == again_inhibit);
+    }
+    assert(stressed > 32000 / FUZZ_EVAL_GC_STRESS_ONE_IN / 2 &&
+           stressed < 32000 / FUZZ_EVAL_GC_STRESS_ONE_IN * 2);
+
+    for (int inhibit = 0; inhibit < 2; inhibit++) {
+        static char input[FUZZ_MAX_INPUT];
+        size_t size;
+
+        /* A stressed input runs as any other, whether it completes, stops
+         * at an error or runs out of budget, and the window is closed
+         * when it is over. */
+        const char *sources[] = {
+            "f <- function(n) { s <- 0; for (i in 1:n) s <- s + i; s }; f(100)",
+            "x <- list(a = 1:3); x[[1]][2] <- 9L; missing_name",
+            "repeat {}",
+            "if (",
+        };
+        for (size_t i = 0; i < sizeof(sources) / sizeof(*sources); i++) {
+            size = stressed_input(sources[i], inhibit, input, sizeof(input));
+            eval_run((const uint8_t *)input, size);
+            assert(eval_budget == 0);
+            assert(gc_torture_gap() == 0);
+        }
+
+        /* The window ends by itself: 200000 strings are 200000
+         * allocations in one C loop, which under gctorture() would be as
+         * many collections, minutes of them. */
+        size = stressed_input("x <- as.character(1:200000)", inhibit, input, sizeof(input));
+        clock_t start = clock();
+        eval_run((const uint8_t *)input, size);
+        assert((double)(clock() - start) / CLOCKS_PER_SEC < 10);
+        assert(gc_torture_gap() == 0);
+
+        /* And inside it a missing PROTECT is fatal. */
+        fflush(NULL);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            /* The child is this thread, the one R runs on. */
+            use_unprotected_object(inhibit);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) != 0));
+    }
+
+    check("40 + 2", 0, 42);
+    puts("eval harness GC stress checks passed");
+}
+
 /* Whether compiler::compile() is bccompile.c (features/0001) rather than
  * cmp.R; stock R has no nativeCompiler internal. */
 static int native_compiler(void)
@@ -685,6 +793,7 @@ static void run_checks(void *unused)
 
     check("40 + 2", 0, 42);
     puts("eval harness checks passed");
+    check_gc_stress();
 }
 
 /* AFL++'s driver forks its forkserver after LLVMFuzzerInitialize, so
