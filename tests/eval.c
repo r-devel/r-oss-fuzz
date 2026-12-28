@@ -750,6 +750,17 @@ static void check_closures(void)
     check("a <- 1; attr(a, 'k') <- list(1, 'x'); b <- 1; attr(b, 'k') <- list(1, 'x'); identical(a, b)", 0, 1);
     check("x <- double(200000); y <- double(200000); identical(list(x, x), list(y, y))", 0, 1);
 
+    /* An attribute's name is part of it. */
+    snprintf(named, sizeof(named), "x <- 1; attr(x, '%s') <- 2; typeof(rep(list(x), 5000L))", name);
+    check_error(named, large);
+    check("x <- 1; attr(x, 'k') <- 2; typeof(rep(list(x), 5000L)) == 'list'", 0, 1);
+
+    /* An environment can hold itself as an attribute; it is not walked. */
+    check("f <- function(x) UseMethod('f'); "
+          "f.default <- function(x) { e <- .GenericCallEnv; levels(e) <- list(e); typeof(e) }; "
+          "f(1) == 'environment'", 0, 1);
+    check("typeof(1) == 'double'", 0, 1);
+
     /* Every object costs something, so that sharing ones with nothing in
      * them but attributes is not free. */
     check_error("x <- list(); for (i in 1:40) { y <- list(); attributes(y) <- list(a = x, b = x); x <- y }; "

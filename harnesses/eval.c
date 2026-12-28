@@ -521,8 +521,8 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     coercion) walks the paths; a character vector can hold one 4 MB
  *     string a hundred thousand times; an attribute can hold either.  So
  *     the arguments are measured written out in full: every element,
- *     string byte, pairlist cell with its tag and attribute, the name of
- *     a symbol and the formals and body of a closure, a shared part once
+ *     string byte, pairlist cell and attribute with its name, the name
+ *     of a symbol and the formals and body of a closure, a shared part once
  *     for each path to it.  Every object costs one before anything in it
  *     is looked at, so no path is walked for free, and the measuring
  *     stops with an error at FUZZ_EVAL_MAX_STRING_WORK, which without
@@ -662,14 +662,17 @@ static void eval_closure_measure_element(SEXP x, eval_measure_t *measure)
 
 static SEXP eval_closure_measure_attribute(SEXP tag, SEXP value, void *data)
 {
-    (void)tag;
+    eval_closure_charge(data, 1 + (double)LENGTH(PRINTNAME(tag)));
     eval_closure_measure(value, data);
     return NULL;
 }
 
 /* Charges x written out in full and returns its length; see Tier 3.
  * Nothing here takes the length of what has not been charged: a
- * pairlist's is a walk, and an environment's a count of its bindings. */
+ * pairlist's is a walk, and an environment's a count of its bindings.
+ * An environment is one object and nothing more.  It is the only thing
+ * here that can hold itself, as an attribute, and written out it is its
+ * address. */
 static double eval_closure_measure(SEXP x, eval_measure_t *measure)
 {
     double length = 1;
@@ -678,7 +681,13 @@ static double eval_closure_measure(SEXP x, eval_measure_t *measure)
         return 0;
     eval_closure_charge(measure, 1);
 
+    /* A list can be nested as deep as the budget lets a loop run. */
+    R_CheckStack();
+
     switch (TYPEOF(x)) {
+    case ENVSXP:
+        return 1;
+
     case SYMSXP:
         length = (double)LENGTH(PRINTNAME(x));
         eval_closure_charge(measure, length);
