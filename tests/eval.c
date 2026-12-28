@@ -715,6 +715,14 @@ static void check_closures(void)
     check(LONG_STRING "nchar(toupper(list(1:100, s)))[2]", 0, 200000);
     check("sum(nchar(substring('abcdef', 1:3, 3:5)))", 0, 9);
 
+    /* Each element takes a string from every argument. */
+#define THIRTY "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
+    check("x <- rep_len(" THIRTY ", 100000L); length(pmin.int(x))", 0, 100000);
+    check_error("x <- rep_len(" THIRTY ", 100000L); "
+                "pmin.int(x, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j')", long_strings);
+    check("pmin.int(c('b', 'a'), 'ab', 'aa')[1] == 'aa'", 0, 1);
+#undef THIRTY
+
     /* An element of a list is one string when the list is coerced, as
      * long as all of it.  So is a symbol, as long as its name, and a
      * function, as long as its formals and body; the names in a call
@@ -771,6 +779,8 @@ static void check_closures(void)
     check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); unlist(x)", large);
     check_error("s <- as.character(1:1000); nchar(rep_len(list(s), 5000))", large);
     check("x <- list(1); for (i in 1:10) x <- list(x, x); length(unlist(x))", 0, 1024);
+    check_error("x <- vector('list', 300000L); for (i in 1:3) x <- list(x, x); typeof(x)", large);
+    check("x <- vector('list', 300000L); typeof(list(x, x)) == 'list'", 0, 1);
 
     /* Pairlists and calls are walked a cell at a time, within the same
      * bound, and what is not data counts as one. */
@@ -804,6 +814,8 @@ static void check_closures(void)
         snprintf(counted, sizeof(counted), "length(%s) >= 0", source);
         check(counted, 0, 1);
     }
+    check_error("unique(expression(f()))", "list argument not hashed");
+    check("length(unique(expression(1, 'a', 1)))", 0, 2);
     check("length(unique(as.list(1:1000)))", 0, 1000);
     check("unique(as.list(1:1001))", 1, 0);
     check("unique(list(sum, max))", 1, 0);

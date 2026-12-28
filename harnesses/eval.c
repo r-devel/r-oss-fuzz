@@ -531,8 +531,11 @@ static SEXP eval_run_init(const char *source, SEXP env)
  *     is for the order of magnitude, not the byte.
  *   - Recycling.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
- *     500000-element vector both fit in the heap: nchar() of the one
- *     recycled over the other is 10^12 bytes.  So the longest argument
+ *     500000-element vector both fit in the heap: substring() of the
+ *     one at each of the other's positions is 10^12 bytes.  For each
+ *     element of the longest argument a function reads at most one
+ *     string from each argument (pmin() compares one from each of
+ *     hundreds), so the longest argument times the number of arguments
  *     times the widest string must be within the same limit, where an
  *     element of a list is as wide as all of it written out, since
  *     coercing the list deparses that element into one string.
@@ -677,9 +680,9 @@ static double eval_closure_measure(SEXP x, eval_measure_t *measure)
 {
     double length = 1;
 
+    eval_closure_charge(measure, 1);
     if (x == R_NilValue)
         return 0;
-    eval_closure_charge(measure, 1);
 
     /* A list can be nested as deep as the budget lets a loop run. */
     R_CheckStack();
@@ -763,7 +766,7 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
     if (R_DotsLength(frame) > 0)
         dots = R_getVarEx(R_DotsSymbol, frame, FALSE, R_NilValue);
 
-    double longest = 0;
+    double longest = 0, arguments = 0;
     eval_measure_t measure = { 0, 0 };
     for (; dots != R_NilValue; dots = CDR(dots)) {
         SEXP argument = CAR(dots);
@@ -778,8 +781,9 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
         double length = eval_closure_measure(argument, &measure);
         if (length > longest)
             longest = length;
+        arguments++;
     }
-    if (longest * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
+    if (longest * arguments * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
         Rf_error("strings too long for the eval target");
 
     return R_NilValue;
