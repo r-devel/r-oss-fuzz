@@ -462,25 +462,30 @@ static SEXP eval_run_init(const char *source, SEXP env)
  * use unevaluated (the branch ifelse() does not take), so a call can
  * fail here that succeeds in R.
  *
- *   - Shared lists.  x <- list(x, x), forty times, is forty small lists
- *     and 2^40 paths, and everything that walks a list walks the paths.
- *     Measuring the arguments stops after FUZZ_EVAL_MAX_STRING_WORK
- *     strings, list elements and pairlist cells, more than arguments
- *     that share nothing can hold in the heap.
- *   - Strings.  A string function is linear in its longest string for
+ *   - Shared parts.  x <- list(x, x), forty times, is forty small lists
+ *     and 2^40 paths, and what walks a list (unlist(), identical(), a
+ *     coercion) walks the paths; a character vector can hold one 4 MB
+ *     string a hundred thousand times; an attribute can hold either.  So
+ *     the arguments are measured written out in full: every element,
+ *     string byte, pairlist cell and attribute, a shared part once for
+ *     each path to it.  The measuring stops with an error at
+ *     FUZZ_EVAL_MAX_STRING_WORK, which without sharing only a raw vector
+ *     longer than that reaches.
+ *   - Recycling.  A string function is linear in its longest string for
  *     each element it is recycled over, and one 4 MB string and a
  *     500000-element vector both fit in the heap: nchar() of the one
- *     recycled over the other is 10^12 bytes.  The longest string in the
- *     arguments times the most strings an argument can become (its
- *     elements, with those of a list's elements, and one for an element
- *     that has none) must be within FUZZ_EVAL_MAX_STRING_WORK.
+ *     recycled over the other is 10^12 bytes.  The longest argument
+ *     times the widest string must be within the same limit, where an
+ *     element of a list is as wide as all of it written out, since
+ *     coercing the list deparses that element into one string.
  *   - Widths.  strrep() and the width of format(), formatC() and
  *     encodeString() make strings that no argument holds, in buffers the
  *     heap limit does not count: strrep("a", 2e9) is 2 GB and 17 s.  For
  *     these the shim also calls a guard, a function with the closure's
  *     own formals so that the argument is found however it was passed,
  *     which returns the bytes the call can write for each string; times
- *     the same count of strings, the same limit applies.
+ *     the strings the arguments can become (their elements, a list's
+ *     flattened), the same limit applies.
  *   - Patterns.  prettyNum(), and format() and formatC() through it,
  *     paste big.interval and small.interval into a regular expression.
  *     Their guards return Inf unless both are numbers from 1 to 100, and
@@ -615,67 +620,107 @@ static int eval_closure_hashable(SEXP x)
 }
 
 typedef struct {
-    double walked;  /* strings and list elements looked at so far */
-    int longest;    /* bytes in the longest string among them */
+    double written;   /* elements, string bytes and cells so far */
+    double elements;  /* strings these can become, lists flattened */
+    double widest;    /* bytes in the widest string an element can become */
 } eval_measure_t;
 
-static void eval_closure_walk(eval_measure_t *measure, double elements)
+static void eval_closure_charge(eval_measure_t *measure, double amount)
 {
-    measure->walked += elements;
-    if (measure->walked > FUZZ_EVAL_MAX_STRING_WORK)
+    measure->written += amount;
+    if (measure->written > FUZZ_EVAL_MAX_STRING_WORK)
         Rf_error("arguments too large for the eval target");
 }
 
-/* The most strings x can become: its elements, with those of a list's
- * elements in place of the list's, and one for an element with none.
- * Nothing here takes the length of what it has not been charged for: a
+static double eval_closure_measure(SEXP x, eval_measure_t *measure);
+
+/* An element of a list or pairlist: coerced to a string it is all of
+ * itself in one, and with nothing in it still one string. */
+static void eval_closure_measure_element(SEXP x, eval_measure_t *measure)
+{
+    double written = measure->written, elements = measure->elements;
+    eval_closure_measure(x, measure);
+
+    if (measure->written - written > measure->widest)
+        measure->widest = measure->written - written;
+    if (measure->elements == elements)
+        measure->elements++;
+}
+
+static SEXP eval_closure_measure_attribute(SEXP tag, SEXP value, void *data)
+{
+    (void)tag;
+    eval_closure_measure(value, data);
+    return NULL;
+}
+
+/* Charges x written out in full and returns its length; see Tier 3.
+ * Nothing here takes the length of what has not been charged: a
  * pairlist's is a walk, and an environment's a count of its bindings. */
 static double eval_closure_measure(SEXP x, eval_measure_t *measure)
 {
-    double count = 0, elements;
+    double length = 1;
 
     switch (TYPEOF(x)) {
     case NILSXP:
         return 0;
 
     case LGLSXP: case INTSXP: case REALSXP: case CPLXSXP: case RAWSXP:
-        return (double)XLENGTH(x);
+        length = (double)XLENGTH(x);
+        eval_closure_charge(measure, length);
+        measure->elements += length;
+        break;
 
     case STRSXP:
-        eval_closure_walk(measure, (double)XLENGTH(x));
+        length = (double)XLENGTH(x);
+        eval_closure_charge(measure, length);
+        measure->elements += length;
         for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
-            if (LENGTH(STRING_ELT(x, i)) > measure->longest)
-                measure->longest = LENGTH(STRING_ELT(x, i));
+            int bytes = LENGTH(STRING_ELT(x, i));
+            eval_closure_charge(measure, bytes);
+            if (bytes > measure->widest)
+                measure->widest = bytes;
         }
-        return (double)XLENGTH(x);
+        break;
 
     case VECSXP: case EXPRSXP:
-        eval_closure_walk(measure, (double)XLENGTH(x));
-        for (R_xlen_t i = 0; i < XLENGTH(x); i++) {
-            elements = eval_closure_measure(VECTOR_ELT(x, i), measure);
-            count += elements > 1 ? elements : 1;
-        }
-        return count;
+        length = (double)XLENGTH(x);
+        eval_closure_charge(measure, length);
+        for (R_xlen_t i = 0; i < XLENGTH(x); i++)
+            eval_closure_measure_element(VECTOR_ELT(x, i), measure);
+        break;
 
     case LISTSXP: case LANGSXP:
-        while (TYPEOF(x) == LISTSXP || TYPEOF(x) == LANGSXP) {
-            eval_closure_walk(measure, 1);
-            elements = eval_closure_measure(CAR(x), measure);
-            count += elements > 1 ? elements : 1;
-            x = CDR(x);
+        length = 0;
+        for (SEXP cell = x;
+             TYPEOF(cell) == LISTSXP || TYPEOF(cell) == LANGSXP;
+             cell = CDR(cell)) {
+            length++;
+            eval_closure_charge(measure, 1);
+            eval_closure_measure_element(CAR(cell), measure);
         }
-        return count;
+        break;
 
     default:
-        return 1;
+        eval_closure_charge(measure, 1);
+        measure->elements++;
+        break;
     }
+
+    /* Names and dimensions are not more strings for the call to make. */
+    if (ANY_ATTRIB(x)) {
+        double elements = measure->elements;
+        R_mapAttrib(x, eval_closure_measure_attribute, measure);
+        measure->elements = elements;
+    }
+    return length;
 }
 
 /* Entry points of the shims.  eval_closure_enter runs before the base
  * closure is called, and before its guard, with the closure's flags, and
  * looks at the arguments in the `...` of the shim's frame; it returns
- * the most strings one of them can become.  eval_closure_width takes
- * that and what the guard returned. */
+ * the strings they can become.  eval_closure_width takes that and what
+ * the guard returned. */
 static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
 {
     (void)call;
@@ -691,8 +736,8 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
     if (R_DotsLength(frame) > 0)
         dots = R_getVarEx(R_DotsSymbol, frame, FALSE, R_NilValue);
 
-    double count = 0;
-    eval_measure_t measure = { 0, 0 };
+    double longest = 0;
+    eval_measure_t measure = { 0, 0, 0 };
     for (; dots != R_NilValue; dots = CDR(dots)) {
         SEXP argument = CAR(dots);
         if (argument == R_MissingArg)
@@ -703,19 +748,19 @@ static SEXP eval_closure_enter(SEXP call, SEXP op, SEXP args, SEXP frame)
         if ((flags & EVAL_CLOSURE_HASHED) && !eval_closure_hashable(argument))
             Rf_error("list argument not hashed in the eval target");
 
-        double elements = eval_closure_measure(argument, &measure);
-        if (elements > count)
-            count = elements;
+        double length = eval_closure_measure(argument, &measure);
+        if (length > longest)
+            longest = length;
     }
-    if (count * measure.longest > FUZZ_EVAL_MAX_STRING_WORK)
+    if (longest * measure.widest > FUZZ_EVAL_MAX_STRING_WORK)
         Rf_error("strings too long for the eval target");
 
-    return Rf_ScalarReal(count);
+    return Rf_ScalarReal(measure.elements);
 }
 
-static SEXP eval_closure_width(SEXP count, SEXP width)
+static SEXP eval_closure_width(SEXP elements, SEXP width)
 {
-    double strings = Rf_asReal(count) > 1 ? Rf_asReal(count) : 1;
+    double strings = Rf_asReal(elements) > 1 ? Rf_asReal(elements) : 1;
     if (!(strings * Rf_asReal(width) <= FUZZ_EVAL_MAX_STRING_WORK))
         Rf_error("result too wide for the eval target");
 

@@ -461,9 +461,14 @@ static void check_closures(void)
     check_error("strrep('ab', 2000001)", wide);
     check("nchar(strrep('ab', 1000000))", 0, 2000000);
     check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(s)", 0, 200000);
-    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(rep_len(s, 100))", long_strings);
     check_error("s <- paste(rep_len('ab', 100000), collapse = ''); substring(s, 1:100, 9)", long_strings);
-    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); toupper(list(1:100, s))", long_strings);
+    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); startsWith(s, character(100))", long_strings);
+    check("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(toupper(list(1:100, s)))[2]", 0, 200000);
+
+    /* An element of a list is one string when the list is coerced, as
+     * long as all of it. */
+    check_error("paste0(list(rep_len('a', 10000L)), character(100000L))", long_strings);
+    check("length(paste0(list(rep_len('a', 100L)), character(1000L)))", 0, 1000);
 
     /* A list element with nothing in it is still a string to pad or to
      * recycle over. */
@@ -472,8 +477,18 @@ static void check_closures(void)
     check_error("paste(vector('list', 10000L), strrep('a', 1000L))", long_strings);
     check("length(paste(vector('list', 1000L), strrep('a', 1000L)))", 0, 1000);
 
-    /* Forty lists that share their elements are 2^40 paths. */
+    /* The arguments are measured written out in full.  Forty lists that
+     * share their elements are 2^40 paths, a vector can hold one string
+     * many times, and identical() compares every path and attribute. */
     const char *large = "arguments too large";
+    check_error("s <- paste(rep_len('ab', 100000), collapse = ''); nchar(rep_len(s, 100))", large);
+    check_error("x <- double(200000); y <- double(200000); "
+                "for (i in 1:19) { x <- list(x, x); y <- list(y, y) }; identical(x, y)", large);
+    check_error("x <- list(1); for (i in 1:40) x <- list(x, x); "
+                "a <- 1; attr(a, 'k') <- x; b <- 1; attr(b, 'k') <- x; identical(a, b)", large);
+    check("a <- 1; attr(a, 'k') <- list(1, 'x'); b <- 1; attr(b, 'k') <- list(1, 'x'); identical(a, b)", 0, 1);
+    check("x <- double(200000); y <- double(200000); identical(list(x, x), list(y, y))", 0, 1);
+    check_error("rawToChar(raw(4000001))", large);
     check_error("x <- list(1); for (i in 1:40) x <- list(x, x); typeof(x)", large);
     check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); unlist(x)", large);
     check_error("x <- list('a'); for (i in 1:40) x <- list(x, x); encodeString(x, width = 1)", large);
@@ -503,6 +518,22 @@ static void check_closures(void)
     check_error("formatC(1.5, small.mark = ' ', small.interval = '1}|x{1')", wide);
     check_error("prettyNum(list('a'), big.mark = ',', width = 30000000)", wide);
     check_error("prettyNum(123, width = 8L)", wide);
+    const char *hashed[] = {
+        "match(%s, 1)", "match(1, %s)", "%s %%in%% 1", "1 %%in%% %s", "duplicated(%s)",
+        "unique(%s)", "anyDuplicated(%s)", "setdiff(%s, 1)", "setdiff(1, %s)",
+        "union(%s, 1)", "union(1, %s)", "intersect(%s, 1)", "intersect(1, %s)",
+        "is.element(%s, 1)", "is.element(1, %s)",
+    };
+    for (size_t i = 0; i < sizeof(hashed) / sizeof(*hashed); i++) {
+        char source[64], counted[80];
+        snprintf(source, sizeof(source), hashed[i], "list(list(1))");
+        check_error(source, "list argument not hashed");
+        snprintf(source, sizeof(source), hashed[i], "list(sum)");
+        check_error(source, "list argument not hashed");
+        snprintf(source, sizeof(source), hashed[i], "list(1, 'a')");
+        snprintf(counted, sizeof(counted), "length(%s) >= 0", source);
+        check(counted, 0, 1);
+    }
     check("length(unique(as.list(1:1000)))", 0, 1000);
     check("unique(as.list(1:1001))", 1, 0);
     check("unique(list(sum, max))", 1, 0);
