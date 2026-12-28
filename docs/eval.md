@@ -287,9 +287,11 @@ allocation and the 131072nd, with a uniformly chosen number of bits: about
 one window in nine starts at the first allocation and one in thirty-six
 past the 65536th, which favours the early allocations every input makes
 without leaving the parser and the compiler as all a window ever covers.
-Held back, a stale node is recognised however late it is used, but a large
-vector then stays allocated, where ASAN cannot see a stale read of its
-data; half the stressed inputs run each way. What the same window covers
+Held back, a stale node is recognised at any use before the window ends;
+after that it can be handed out again, and whether a later use is caught
+depends on whether it has been. A large vector that is held back stays
+allocated, where ASAN cannot see a stale read of its data; so half the
+stressed inputs run each way. What the same window covers
 can still differ between a fuzzing session and a fresh process, because
 earlier inputs leave symbols behind and the parser then allocates
 differently; that is true of any finding here, and a stress finding that
