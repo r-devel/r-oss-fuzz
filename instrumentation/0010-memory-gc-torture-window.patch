@@ -55,7 +55,7 @@ diff --git a/src/main/memory.c b/src/main/memory.c
  }  while(0)
  
  static void R_gc_internal(R_size_t size_needed);
-@@ -2058,6 +2074,7 @@
+@@ -2063,6 +2079,7 @@
  attribute_hidden
  void R_gc_torture(int gap, int wait, Rboolean inhibit)
  {
@@ -63,7 +63,7 @@ diff --git a/src/main/memory.c b/src/main/memory.c
      if (gap != NA_INTEGER && gap >= 0)
  	gc_force_wait = gc_force_gap = gap;
      if (gap > 0) {
-@@ -2073,6 +2090,17 @@
+@@ -2078,6 +2095,17 @@
  #endif
  }
  
